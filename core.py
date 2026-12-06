@@ -26,7 +26,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from gateway import ShareGateway
 
 APP_NAME = "8VPN"
-VERSION = "7.8"
+VERSION = "7.8.1"
 TELEGRAM = "https://t.me/Clubapp8"
 
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
@@ -337,6 +337,57 @@ def http_on(s) -> bool:
 def local_of(bind: str) -> str:
     """Address this app uses to reach a listener that is bound to `bind`."""
     return "127.0.0.1" if bind in ("0.0.0.0", "") else bind
+
+
+# ------------------------------------------------------------ WARP identity backup
+# The WARP identity (aether*.toml) is created through api.cloudflareclient.com, which filtering often resets.
+# Once one exists it is copied to a folder that "Clear cache" does not touch and restored when it is missing.
+def _aether_dir(): return os.path.join(DATA_DIR, "aether")
+def _identity_dir(): return os.path.join(DATA_DIR, "identity")
+
+
+def _identity_files(folder):
+    try:
+        return [f for f in os.listdir(folder) if f.lower().endswith(".toml")]
+    except OSError:
+        return []
+
+
+def identity_missing() -> bool:
+    return not _identity_files(_aether_dir())
+
+
+def identity_backup(log=lambda m: None):
+    src, dst = _aether_dir(), _identity_dir()
+    names = _identity_files(src)
+    if not names:
+        return
+    try:
+        os.makedirs(dst, exist_ok=True)
+        for f in names:
+            a, b = os.path.join(src, f), os.path.join(dst, f)
+            if not os.path.exists(b) or os.path.getmtime(a) > os.path.getmtime(b):
+                shutil.copy2(a, b)
+    except OSError as e:
+        log(f"identity backup failed: {e}")
+
+
+def identity_restore(log=lambda m: None) -> bool:
+    """Puts the saved identity back when the Aether folder has none (cache cleared, new folder)."""
+    if not identity_missing():
+        return False
+    names = _identity_files(_identity_dir())
+    if not names:
+        return False
+    try:
+        os.makedirs(_aether_dir(), exist_ok=True)
+        for f in names:
+            shutil.copy2(os.path.join(_identity_dir(), f), os.path.join(_aether_dir(), f))
+        log("restored the saved WARP identity (no new registration needed)")
+        return True
+    except OSError as e:
+        log(f"identity restore failed: {e}")
+        return False
 
 
 # ------------------------------------------------------------ custom Tor bridges
@@ -1103,6 +1154,11 @@ class Controller(QObject):
         self._stalls = 0
         LOCAL["host"] = local_of(socks_bind(s))
         tries = s.tries()
+        if not route_of(s).no_warp and identity_missing() and not _identity_files(_identity_dir()):
+            # First registration goes through api.cloudflareclient.com, which the network often resets:
+            # give it more attempts before giving up.
+            tries = max(tries, 8)
+            self._log("no WARP identity yet: registration may need several attempts")
         failures = cycle = 0
         ever_up = force_fresh = False
         self._psi_slot = 0
@@ -1281,6 +1337,8 @@ class Controller(QObject):
         r = route_of(s)
         args = aether_args(s, fresh, self._psi_slot)
         os.makedirs(os.path.join(DATA_DIR, "aether"), exist_ok=True)
+        if not r.no_warp:
+            identity_restore(self._log)
         if r.psiphon:
             clean_psiphon_dirs(self._psi_slot)  # a failed earlier slot may be broken or locked
         self._psiphon_ready = False
@@ -1486,6 +1544,7 @@ class Controller(QObject):
             pass
 
     def _after_connect(self, port):
+        identity_backup(self._log)
         self._fetch_exit(port)
         self._speed_test(port)
 
