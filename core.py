@@ -10,6 +10,7 @@ Optional: a share gateway (gateway.py) - one address + port (SOCKS5 and HTTP tog
 output of the connected mode for other devices.
 """
 import ctypes
+import ipaddress
 import json
 import os
 import re
@@ -889,7 +890,9 @@ def aether_args(s, fresh: bool, psi_slot: int = 0):
 
     if s.route_block.strip():
         a += ["--route-block", csv(s.route_block)]
-    if s.route_direct.strip():
+    # The Direct list is matched by the TUN rules (singbox_config) in VPN mode, so Aether must not
+    # bypass the tunnel a second time. Proxy mode has no TUN, so there the core keeps the list.
+    if s.route_direct.strip() and s.mode != "vpn":
         a += ["--route-direct", csv(s.route_direct)]
     if s.upstream.strip():
         a += ["--upstream", s.upstream.strip()]
@@ -942,6 +945,51 @@ def split_names(v: str):
     return list(dict.fromkeys(out))
 
 
+_dom_re = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+
+
+def _cidr(x: str):
+    """'1.2.3.4' -> '1.2.3.4/32', '10.0.0.0/8' -> unchanged. None when it is not an address."""
+    try:
+        return str(ipaddress.ip_network(x, strict=False))
+    except ValueError:
+        return None
+
+
+def direct_rules(v: str):
+    """TUN route rules for the Direct list: domains, IPs, CIDR, port:25, private.
+
+    Aether matched this list against the SOCKS5 request only (routing.rs: decide(host, port)),
+    which carries a name whenever a program addresses a host by name: its IP, CIDR and "private"
+    entries therefore fired only for IP literals. sing-box sees every connection and its sniffed
+    name, so the list is matched here instead."""
+    doms, nets, ports = [], [], []
+    for x in re.split(r"[,\n ;]+", v or ""):
+        x = x.strip().lower().rstrip(".")
+        if not x or x in ("private", "lan"):
+            continue                                   # already covered by the ip_is_private rule
+        m = re.fullmatch(r"port:(\d{1,5})", x)
+        if m:
+            if 1 <= int(m.group(1)) <= 65535:
+                ports.append(int(m.group(1)))
+            continue
+        net = _cidr(x)
+        if net:
+            nets.append(net)
+        elif _dom_re.match(x.lstrip("*.")):
+            # The domain itself and its subdomains, but not lookalikes: "shop.example.com" and
+            # "example.com" match, "notexample.com" does not.
+            doms.append(r"(?i)(^|\.)" + re.escape(x.lstrip("*.")) + "$")
+    rules = []
+    if doms:
+        rules.append({"domain_regex": doms, "outbound": "direct"})
+    if nets:
+        rules.append({"ip_cidr": nets, "outbound": "direct"})
+    if ports:
+        rules.append({"port": ports, "outbound": "direct"})
+    return rules
+
+
 def singbox_config(s, stack=None) -> dict:
     r = route_of(s)
     v6 = s.ip_version != "4" and not r.slow
@@ -961,11 +1009,11 @@ def singbox_config(s, stack=None) -> dict:
         rules.append({"process_name": apps, "outbound": "direct"})
     elif apps and s.split_mode == "include":
         rules.append({"process_name": apps, "invert": True, "outbound": "direct"})
-    rules += [
-        {"protocol": "dns", "action": "hijack-dns"},
-        # Refuse QUIC so apps fall back to TCP at once instead of waiting on a slow UDP relay.
-        {"network": "udp", "port": 443, "action": "reject"},
-    ]
+    rules.append({"protocol": "dns", "action": "hijack-dns"})
+    rules += direct_rules(s.route_direct)   # Direct list: matched here, not in the core
+    # Refuse QUIC so apps fall back to TCP at once instead of waiting on a slow UDP relay.
+    # (Kept after the Direct list: a host that leaves directly may use QUIC.)
+    rules.append({"network": "udp", "port": 443, "action": "reject"})
     if r.tor:
         rules.append({"network": "udp", "action": "reject"})  # Tor has no UDP at all
     rules.append({"ip_is_private": True, "outbound": "direct"})

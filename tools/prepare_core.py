@@ -20,6 +20,17 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE, DL = os.path.join(ROOT, "core"), os.path.join(ROOT, "dl")
 
 
+def curl(url, dest):
+    """Windows' curl uses Schannel, so it validates chains that Python's bundled OpenSSL rejects."""
+    import subprocess
+    exe = shutil.which("curl") or "curl"
+    r = subprocess.run([exe, "-sSL", "--fail", "--retry", "2", "--max-time", "600",
+                        "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) 8vpn-build",
+                        "-o", dest, url])
+    if r.returncode != 0 or not os.path.exists(dest) or os.path.getsize(dest) == 0:
+        raise SystemExit(f"curl exit {r.returncode} for {url}")
+
+
 def get(url, dest, headers=None, tries=4):
     import time
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) 8vpn-build"
@@ -35,6 +46,15 @@ def get(url, dest, headers=None, tries=4):
         except Exception as e:  # noqa: BLE001
             last = e
             print("  failed:", e, flush=True)
+            # Networks with a TLS-inspecting middlebox make urllib fail with CERTIFICATE_VERIFY_FAILED
+            # while curl (Schannel) still works, so fall back to it before retrying.
+            try:
+                curl(url, dest)
+                print("  ->", os.path.getsize(dest), "bytes (curl)", flush=True)
+                return
+            except SystemExit as e2:
+                last = e2
+                print("  curl also failed:", e2, flush=True)
             time.sleep(3 * i)
     raise SystemExit(f"download failed after {tries} tries: {url}\n{last}")
 
