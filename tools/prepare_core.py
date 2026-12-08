@@ -1,6 +1,10 @@
-"""Downloads Aether, sing-box and Wintun and lays them out in ./core (used by the GitHub workflow).
+"""Lays out ./core (used by the GitHub workflow): Aether, sing-box, Wintun and fxcore.
 
-    core/aether.exe, core/pt/...   (whole Aether folder: Psiphon and Tor transports live in pt/)
+Aether is built from source by the workflow (same repository and ref as the Android app, clubapp8/Aether@main)
+and arrives in ./aether-dist (aether.exe, aether.exe.sha256, aether.ref and pt/). If ./aether-dist is missing,
+AETHER_FROM_RELEASE=1 falls back to the upstream CluvexStudio release zip named by AETHER_REF (local use only).
+
+    core/aether.exe, core/pt/...   (Psiphon and Tor transports live in pt/)
     core/sing-box.exe
     core/fxcore.exe                (Firefox VPN core, built by the workflow's fxcore job)
     core/wintun.dll
@@ -14,7 +18,9 @@ import sys
 import urllib.request
 import zipfile
 
-AETHER_REF = os.environ.get("AETHER_REF", "v2.4.8")
+AETHER_REPO = os.environ.get("AETHER_REPO", "clubapp8/Aether")
+AETHER_REF = os.environ.get("AETHER_REF", "main")  # branch, tag or commit of AETHER_REPO
+AETHER_RELEASE_TAG = os.environ.get("AETHER_RELEASE_TAG", "v2.4.8")  # only for AETHER_FROM_RELEASE=1
 SINGBOX_VERSION = os.environ.get("SINGBOX_VERSION", "1.13.21")
 WINTUN_VERSION = os.environ.get("WINTUN_VERSION", "0.14.1")
 
@@ -59,13 +65,13 @@ def find(root, name):
 
 
 def aether_asset_url():
-    base = f"https://github.com/CluvexStudio/Aether/releases/download/{AETHER_REF}/aether-windows-x86_64.zip"
+    base = f"https://github.com/CluvexStudio/Aether/releases/download/{AETHER_RELEASE_TAG}/aether-windows-x86_64.zip"
     try:  # ask the API for the real asset name first (in case it was renamed)
         h = {"Accept": "application/vnd.github+json"}
         if os.environ.get("GITHUB_TOKEN"):
             h["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
         req = urllib.request.Request(
-            f"https://api.github.com/repos/CluvexStudio/Aether/releases/tags/{AETHER_REF}", headers={"User-Agent": "8vpn-build", **h})
+            f"https://api.github.com/repos/CluvexStudio/Aether/releases/tags/{AETHER_RELEASE_TAG}", headers={"User-Agent": "8vpn-build", **h})
         data = json.load(urllib.request.urlopen(req, timeout=60))
         names = [a for a in data.get("assets", []) if a["name"].lower().endswith(".zip")]
         for a in names:
@@ -76,6 +82,37 @@ def aether_asset_url():
     except Exception as e:
         print("release lookup failed, using the default name:", e)
     return base
+
+
+def place_aether():
+    """Copies the workflow-built aether.exe and pt/ into core/ (checks MZ header and .sha256).
+    Returns the source label "<repo>@<ref>@<commit>", or None when ./aether-dist is missing and
+    AETHER_FROM_RELEASE=1 asks for the upstream release instead."""
+    dist = os.environ.get("AETHER_DIST") or os.path.join(ROOT, "aether-dist")
+    exe = os.path.join(dist, "aether.exe")
+    if not os.path.isfile(exe):
+        if os.environ.get("AETHER_FROM_RELEASE") == "1":
+            return None
+        raise SystemExit(f"aether.exe not found at {exe} (the workflow's aether job builds it from "
+                         f"{AETHER_REPO}@{AETHER_REF}; set AETHER_DIST to a local build, "
+                         "or AETHER_FROM_RELEASE=1 to download the upstream release)")
+    with open(exe, "rb") as f:
+        if f.read(2) != b"MZ":
+            raise SystemExit(f"{exe} is not a Windows executable")
+    got = sha256_of(exe)
+    sidecar = exe + ".sha256"
+    if os.path.isfile(sidecar):
+        want = open(sidecar, encoding="utf-8").read().split()[0].strip().lower()
+        if want != got:
+            raise SystemExit(f"aether.exe sha256 mismatch: expected {want}, got {got}")
+    shutil.copy2(exe, os.path.join(CORE, "aether.exe"))
+    pt_src = os.path.join(dist, "pt")
+    if os.path.isdir(pt_src):
+        shutil.copytree(pt_src, os.path.join(CORE, "pt"), dirs_exist_ok=True)
+    ref_file = os.path.join(dist, "aether.ref")
+    ref = open(ref_file, encoding="utf-8").read().strip() if os.path.isfile(ref_file) else f"{AETHER_REPO}@{AETHER_REF}"
+    print(f"aether.exe placed ({os.path.getsize(exe)} bytes, sha256 {got[:16]}..., {ref})")
+    return ref
 
 
 def sha256_of(path):
@@ -120,15 +157,19 @@ def main():
     os.makedirs(CORE)
     os.makedirs(DL)
 
-    get(aether_asset_url(), os.path.join(DL, "aether.zip"))
     get(f"https://github.com/SagerNet/sing-box/releases/download/v{SINGBOX_VERSION}/sing-box-{SINGBOX_VERSION}-windows-amd64.zip",
         os.path.join(DL, "singbox.zip"))
     get(f"https://www.wintun.net/builds/wintun-{WINTUN_VERSION}.zip", os.path.join(DL, "wintun.zip"))
-    for n in ("aether", "singbox", "wintun"):
+    for n in ("singbox", "wintun"):
         unzip(os.path.join(DL, n + ".zip"), os.path.join(DL, n))
 
-    aether_exe = find(os.path.join(DL, "aether"), "aether.exe")
-    shutil.copytree(os.path.dirname(aether_exe), CORE, dirs_exist_ok=True)   # aether.exe + pt/ + ...
+    aether_label = place_aether()
+    if aether_label is None:   # AETHER_FROM_RELEASE=1: upstream release zip (not the fork)
+        get(aether_asset_url(), os.path.join(DL, "aether.zip"))
+        unzip(os.path.join(DL, "aether.zip"), os.path.join(DL, "aether"))
+        aether_exe = find(os.path.join(DL, "aether"), "aether.exe")
+        shutil.copytree(os.path.dirname(aether_exe), CORE, dirs_exist_ok=True)   # aether.exe + pt/ + ...
+        aether_label = f"CluvexStudio/Aether@{AETHER_RELEASE_TAG} (release)"
     shutil.copy2(find(os.path.join(DL, "singbox"), "sing-box.exe"), os.path.join(CORE, "sing-box.exe"))
     wt = [os.path.join(d, "wintun.dll") for d, _, fs in os.walk(os.path.join(DL, "wintun"))
           if "wintun.dll" in fs and os.path.basename(d).lower() == "amd64"]
@@ -137,7 +178,7 @@ def main():
     shutil.copy2(wt[0], os.path.join(CORE, "wintun.dll"))
     fx = place_fxcore()
     with open(os.path.join(CORE, "versions.txt"), "w", encoding="utf-8") as f:
-        f.write(f"aether={AETHER_REF}\nsingbox={SINGBOX_VERSION}\nwintun={WINTUN_VERSION}\n")
+        f.write(f"aether={aether_label}\nsingbox={SINGBOX_VERSION}\nwintun={WINTUN_VERSION}\n")
         if fx:
             f.write(f"fxcore={fx[1]}\nfxcore_sha256={fx[0]}\n")
 
