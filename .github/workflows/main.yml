@@ -29,7 +29,7 @@ env:
   FXCORE_REPO: ${{ inputs.fxcore_repo || 'armanlife/arman-vpn-client' }}
   FXCORE_REF: ${{ inputs.fxcore_ref || '984fcea2a2380bb9f591a52d60accb70f5726a7d' }}
   FXCORE_VERSION: "1.0.22"
-  APP_VERSION: "8.8"
+  APP_VERSION: "8.9"
 
 jobs:
   # Firefox VPN core: the same runner as the Android app (fxcore/main.go), cross-built for Windows.
@@ -185,7 +185,7 @@ jobs:
         shell: bash
         run: pip install -r requirements.txt pyinstaller
 
-      # Release tag, core.VERSION (used by check_update) and APP_VERSION (installer) must agree: tag v8.8 <-> 8.8.
+      # Release tag, core.VERSION (used by check_update) and APP_VERSION (installer) must agree: tag v8.9 <-> 8.9.
       - name: Check version consistency
         shell: bash
         run: |
