@@ -3,9 +3,12 @@ name: Build Windows
 on:
   workflow_dispatch:
     inputs:
+      aether_repo:
+        description: "Aether repository (same as the Android app; use your own fork if you changed the core)"
+        default: "clubapp8/Aether"
       aether_ref:
-        description: "Aether release tag"
-        default: "v2.4.8"
+        description: "Aether tag, branch or full commit hash"
+        default: "main"
       singbox_version:
         description: "sing-box version (without v)"
         default: "1.13.21"
@@ -19,7 +22,8 @@ on:
     tags: ["v*"]
 
 env:
-  AETHER_REF: ${{ inputs.aether_ref || 'v2.4.8' }}
+  AETHER_REPO: ${{ inputs.aether_repo || 'clubapp8/Aether' }}
+  AETHER_REF: ${{ inputs.aether_ref || 'main' }}
   SINGBOX_VERSION: ${{ inputs.singbox_version || '1.13.21' }}
   WINTUN_VERSION: "0.14.1"
   FXCORE_REPO: ${{ inputs.fxcore_repo || 'armanlife/arman-vpn-client' }}
@@ -81,8 +85,92 @@ jobs:
           path: fxcore-dist/
           if-no-files-found: error
 
+  # Aether core: built from source, the same repository and ref as the Android app (clubapp8/Aether@main).
+  # Psiphon and Lyrebird (the pt/ folder) come from the repo's own scripts, exactly like on Android.
+  aether-pt:
+    name: Aether transports (psiphon + lyrebird, windows-amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Aether
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.AETHER_REPO }}
+          ref: ${{ env.AETHER_REF }}
+          path: aether-src
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - name: Build Psiphon and Lyrebird (Go, cross-built for Windows)
+        run: |
+          out="$GITHUB_WORKSPACE/pt-dist"
+          mkdir -p "$out"
+          bash aether-src/pt-build.sh windows amd64 "$out" ""
+          bash aether-src/psiphon-build.sh windows amd64 "$out" ""
+          ls -l "$out"
+          # the scripts name the files <name>.exe on Windows; stop here if one is missing
+          test -n "$(ls "$out" | grep -i '^lyrebird')" || { echo "lyrebird was not built"; exit 1; }
+          test -n "$(ls "$out" | grep -i '^psiphon')" || { echo "psiphon was not built"; exit 1; }
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: aether-pt-windows-amd64
+          path: pt-dist/
+          if-no-files-found: error
+
+  aether:
+    name: Aether core (windows-amd64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Aether
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.AETHER_REPO }}
+          ref: ${{ env.AETHER_REF }}
+          path: aether-src
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: false
+
+      - uses: ilammy/setup-nasm@v1
+
+      - uses: lukka/get-cmake@latest
+
+      - name: Build Aether (Rust, with Tor)
+        shell: bash
+        working-directory: aether-src/aether
+        run: |
+          cargo build --release --features tor --target x86_64-pc-windows-msvc
+          mkdir -p "$GITHUB_WORKSPACE/aether-dist"
+          cp target/x86_64-pc-windows-msvc/release/aether.exe "$GITHUB_WORKSPACE/aether-dist/aether.exe"
+
+      - name: Check and fingerprint the binary
+        shell: bash
+        working-directory: aether-dist
+        run: |
+          test "$(head -c 2 aether.exe)" = "MZ" || { echo "aether.exe is not a Windows executable"; exit 1; }
+          sha256sum aether.exe | cut -d' ' -f1 > aether.exe.sha256
+          echo "${{ env.AETHER_REPO }}@${{ env.AETHER_REF }}@$(git -C ../aether-src rev-parse --short=10 HEAD)" > aether.ref
+          ls -l; cat aether.exe.sha256 aether.ref
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: aether-windows-amd64
+          path: aether-dist/
+          if-no-files-found: error
+
   build:
-    needs: fxcore
+    needs: [fxcore, aether, aether-pt]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -120,7 +208,19 @@ jobs:
           name: fxcore-windows-amd64
           path: fxcore-dist
 
-      - name: Download cores (Aether + pt, sing-box, Wintun) and place fxcore.exe
+      - name: Download aether.exe (built by the aether job)
+        uses: actions/download-artifact@v5
+        with:
+          name: aether-windows-amd64
+          path: aether-dist
+
+      - name: Download Psiphon and Lyrebird (built by the aether-pt job)
+        uses: actions/download-artifact@v5
+        with:
+          name: aether-pt-windows-amd64
+          path: aether-dist/pt
+
+      - name: Download cores (sing-box, Wintun) and place aether.exe, pt/ and fxcore.exe
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
