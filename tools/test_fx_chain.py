@@ -50,6 +50,8 @@ def patch_aether(ok=True):
         return ok
     core.Controller._launch_aether = la
 
+core.Controller._fx_flows = lambda self, s: True   # throughput probe: real one needs a live SOCKS port
+
 # 1) direct firefox
 calls.clear(); patch_wait([True]); patch_aether()
 c, s = mk("firefox")
@@ -66,6 +68,19 @@ names = [x[0] for x in calls]
 assert names == ["fx_start", "fx_stop", "aether", "fx_start"], calls
 assert calls[2] == ("aether", "aether", core.AETHER_FX_PORT, False, False), calls[2]
 assert calls[3] == ("fx_start", f"127.0.0.1:{core.AETHER_FX_PORT}")
+# 2b) direct connects but is throttled -> falls back through Aether too
+calls.clear(); patch_wait([True, True]); patch_aether()
+core.Controller._fx_flows = lambda self, s: False
+c2, s2 = mk("firefox", fallback=True)
+assert c2._launch_core(s2, False) is True
+assert c2._fx_chained is True
+assert [x[0] for x in calls] == ["fx_start", "fx_stop", "aether", "fx_start"], calls
+# fallback off: a throttled direct path is kept (nothing else to try)
+calls.clear(); patch_wait([True]); patch_aether()
+c2, s2 = mk("firefox", fallback=False)
+assert c2._launch_core(s2, False) is True and c2._fx_chained is False
+core.Controller._fx_flows = lambda self, s: True
+
 # dead checks while chained: both processes are watched
 c._fx = type("F", (), {"alive": True})()
 assert c._core_dead(s) == ""

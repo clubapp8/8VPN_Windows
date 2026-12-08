@@ -2129,15 +2129,24 @@ class Controller(QObject):
         if r.name == "firefox":
             if not self._fx_chained:
                 if self._launch_firefox(s):
-                    return True
-                if self._stop.is_set() or not s.fx_fallback:
-                    return False
-                if not os.path.exists(AETHER_EXE):
-                    self._log("Firefox VPN: Aether is missing, so the fallback through Aether is not possible")
-                    return False
-                self._log("Mozilla could not be reached directly: trying through Aether")
-                self._stop_fx()
-                self._fx_chained = True
+                    # Mozilla answered, but on some networks the path is throttled after the handshake
+                    # (connected, yet only a few KB/s). Check real throughput before saying Connected.
+                    if not (s.fx_fallback and os.path.exists(AETHER_EXE)) or self._fx_flows(s):
+                        return True
+                    if self._stop.is_set():
+                        return False
+                    self._log("Mozilla is reachable but throttled on this network: trying through Aether")
+                    self._stop_fx()
+                    self._fx_chained = True
+                else:
+                    if self._stop.is_set() or not s.fx_fallback:
+                        return False
+                    if not os.path.exists(AETHER_EXE):
+                        self._log("Firefox VPN: Aether is missing, so the fallback through Aether is not possible")
+                        return False
+                    self._log("Mozilla could not be reached directly: trying through Aether")
+                    self._stop_fx()
+                    self._fx_chained = True
             if self._launch_chained(s, fresh):
                 return True
             self._fx_chained = False   # the direct way gets another chance on the next attempt
@@ -2145,6 +2154,25 @@ class Controller(QObject):
         if r.name == "aether_firefox":
             return self._launch_chained(s, fresh)
         return self._launch_aether(s, fresh)
+
+    FX_MIN_BPS = 20 * 1024   # below this the direct Mozilla path counts as throttled (bytes/s)
+
+    def _fx_flows(self, s) -> bool:
+        """True when data really moves through fxcore's SOCKS port at a usable speed. Two short downloads;
+        one good one is enough. A probe that fails outright (no answer) also counts as not flowing."""
+        port = exit_port(s)
+        for _ in range(2):
+            if self._stop.is_set():
+                return True
+            r = socks_download(port, "speed.cloudflare.com", "/__down?bytes=300000", 300_000, 8)
+            if r and r[0] == 200 and r[1] > 0 and r[2] > 0:
+                bps = r[1] * 1000 / r[2]
+                self._log(f"Firefox VPN: direct path carries {int(bps / 1024)} KB/s")
+                if bps >= self.FX_MIN_BPS:
+                    return True
+            else:
+                self._log("Firefox VPN: direct path did not carry the test download")
+        return False
 
     def _launch_chained(self, s, fresh: bool) -> bool:
         """Aether first, on its own loopback port (AETHER_FX_PORT); fxcore then reaches Mozilla through it
