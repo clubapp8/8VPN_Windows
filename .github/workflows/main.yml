@@ -5,21 +5,84 @@ on:
     inputs:
       aether_ref:
         description: "Aether release tag"
-        default: "v2.4.0"
+        default: "v2.4.8"
       singbox_version:
         description: "sing-box version (without v)"
         default: "1.13.21"
+      fxcore_repo:
+        description: "Firefox VPN core repository"
+        default: "armanlife/arman-vpn-client"
+      fxcore_ref:
+        description: "Firefox VPN core tag, branch or full commit hash"
+        default: "984fcea2a2380bb9f591a52d60accb70f5726a7d"
   push:
     tags: ["v*"]
 
 env:
-  AETHER_REF: ${{ inputs.aether_ref || 'v2.4.0' }}
+  AETHER_REF: ${{ inputs.aether_ref || 'v2.4.8' }}
   SINGBOX_VERSION: ${{ inputs.singbox_version || '1.13.21' }}
   WINTUN_VERSION: "0.14.1"
-  APP_VERSION: "7.8.1"
+  FXCORE_REPO: ${{ inputs.fxcore_repo || 'armanlife/arman-vpn-client' }}
+  FXCORE_REF: ${{ inputs.fxcore_ref || '984fcea2a2380bb9f591a52d60accb70f5726a7d' }}
+  FXCORE_VERSION: "1.0.22"
+  APP_VERSION: "8.8"
 
 jobs:
+  # Firefox VPN core: the same runner as the Android app (fxcore/main.go), cross-built for Windows.
+  fxcore:
+    name: Firefox VPN core (windows-amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (this repo)
+        uses: actions/checkout@v5
+
+      - name: Checkout the Firefox VPN core source
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ env.FXCORE_REPO }}
+          ref: ${{ env.FXCORE_REF }}
+          path: fx-src
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: fx-src/core/go.mod
+          cache: false
+
+      # The core keeps its packages under internal/, so the runner is built inside its module.
+      - name: Add the 8 VPN runner
+        run: |
+          mkdir -p fx-src/core/cmd/fxcore
+          cp fxcore/main.go fxcore/extra-roots.pem fx-src/core/cmd/fxcore/
+
+      - name: Build fxcore.exe
+        working-directory: fx-src/core
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/fxcore-dist"
+          go build -trimpath \
+            -ldflags "-s -w -buildid= -X github.com/armanlife/arman-vpn-client/core/internal/version.Current=${{ env.FXCORE_VERSION }}" \
+            -o "$GITHUB_WORKSPACE/fxcore-dist/fxcore.exe" ./cmd/fxcore
+
+      - name: Check and fingerprint the binary
+        working-directory: fxcore-dist
+        run: |
+          test "$(head -c 2 fxcore.exe)" = "MZ" || { echo "fxcore.exe is not a Windows executable"; exit 1; }
+          sha256sum fxcore.exe | cut -d' ' -f1 > fxcore.exe.sha256
+          echo "${{ env.FXCORE_REPO }}@${{ env.FXCORE_REF }}" > fxcore.ref
+          ls -l; cat fxcore.exe.sha256 fxcore.ref
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: fxcore-windows-amd64
+          path: fxcore-dist/
+          if-no-files-found: error
+
   build:
+    needs: fxcore
     runs-on: windows-latest
     permissions:
       contents: write
@@ -34,11 +97,47 @@ jobs:
         shell: bash
         run: pip install -r requirements.txt pyinstaller
 
-      - name: Download cores (Aether + pt, sing-box, Wintun)
+      # Release tag, core.VERSION (used by check_update) and APP_VERSION (installer) must agree: tag v8.8 <-> 8.8.
+      - name: Check version consistency
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os, re, sys
+          v = re.search(r'^VERSION = "([^"]+)"', open("core.py", encoding="utf-8").read(), re.M).group(1)
+          app = os.environ["APP_VERSION"]
+          ref = os.environ.get("GITHUB_REF", "")
+          tag = ref[len("refs/tags/"):] if ref.startswith("refs/tags/") else None
+          bad = []
+          if v != app: bad.append(f"core.VERSION={v} != APP_VERSION={app}")
+          if tag is not None and tag.lstrip("vV") != v: bad.append(f"tag {tag} != core.VERSION {v}")
+          if bad: sys.exit("Version mismatch: " + "; ".join(bad))
+          print("version OK:", v, tag or "(no tag)")
+          PY
+
+      - name: Download fxcore.exe (built by the fxcore job)
+        uses: actions/download-artifact@v5
+        with:
+          name: fxcore-windows-amd64
+          path: fxcore-dist
+
+      - name: Download cores (Aether + pt, sing-box, Wintun) and place fxcore.exe
         shell: bash
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python tools/prepare_core.py
+
+      # Pure-logic tests (backup crypto, usage maths, i18n). A failure here stops the build.
+      - name: Unit tests (logic)
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python tools/check_i18n.py
+          python tools/test_fx_backup_crypto.py
+          python tools/test_fx_backup.py
+          python tools/test_fx_usage.py
+          python tools/test_fx_usage_ui.py
+          python tools/test_fx_accounts.py
 
       # Opens every page offscreen and saves screenshots. A failure here does not stop the build,
       # but the log shows the exact Python error.
@@ -48,6 +147,20 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python tools/smoke_test.py
+
+      # Qt widget tests (offscreen). Non-blocking like the smoke test; they all pass locally with PyQt6.
+      - name: UI tests (Qt, offscreen)
+        continue-on-error: true
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python tools/test_fx_accounts_ui.py
+          python tools/test_fx_backup_ui.py
+          python tools/test_fx_signin_ui.py
+          python tools/test_fx_summary_ui.py
+          python tools/test_fx_locations_ui.py
+          python tools/test_fx_main_alert.py
 
       - name: Build folder version
         shell: bash
