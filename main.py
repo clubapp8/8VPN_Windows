@@ -12,6 +12,9 @@ from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPainte
 from PyQt6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
                              QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget)
 
+from fx_signin_ui import FxBridge
+from fx_summary_ui import FxPoller, FxSummaryChip, tray_tooltip
+import fx_usage
 import core
 from core import S, TELEGRAM, VERSION, Controller
 from ui_kit import (L, Btn, Card, Chips, ClickCard, ConnectButton, Dot, Icon, IconButton, LogoMark, SectionTitle,
@@ -126,6 +129,8 @@ def dialog_button(text, on_click):
     return b
 
 
+FX_SAMPLE_MIN_SECONDS = 120   # minimum gap between Firefox usage samples
+
 class ConfirmSheet(Sheet):
     def __init__(self, parent, title, text, ok_text, on_ok):
         super().__init__(parent, title)
@@ -220,6 +225,30 @@ class RegionRow(Btn):
         flag = QLabel()
         flag.setPixmap(flag_pixmap(cc, 30))
         text = QLabel(region_name(cc) if cc else L("region_auto"))
+        chev = Icon("chev_left" if rtl() else "chev_right", 20)
+        for w in (flag, text, chev):
+            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        h.addWidget(flag)
+        h.addWidget(text, 1)
+        h.addWidget(chev)
+
+class FxCountryRow(Btn):
+    """Flag + Firefox location name + chevron (Home and Settings)."""
+
+    def __init__(self, on_click, enabled=True):
+        super().__init__("", "row")
+        self.setStyleSheet("QPushButton#row { padding: 0; }")
+        self.setMinimumHeight(48)
+        self.setEnabled(enabled)
+        self.clicked.connect(on_click)
+        from fx_locations_ui import location_name
+        cc = S.fx_country
+        h = QHBoxLayout(self)
+        h.setContentsMargins(14, 8, 14, 8)
+        h.setSpacing(12)
+        flag = QLabel()
+        flag.setPixmap(flag_pixmap(cc, 30))
+        text = QLabel(location_name(cc, "") if cc else L("fx_pick_location"))
         chev = Icon("chev_left" if rtl() else "chev_right", 20)
         for w in (flag, text, chev):
             w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
@@ -374,6 +403,53 @@ class BridgeEditor(QWidget):
         self.show_info(L("bridge_pasted", n=len(add)))
 
 
+class SniEditor(QWidget):
+    """Custom SNI names for the MASQUE handshake: one box, one name per line (or comma separated), with a live check."""
+
+    def __init__(self, enabled=True):
+        super().__init__()
+        self._enabled = enabled
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(8)
+        v.addWidget(label(L("sni_list"), "sub"))
+        self.edit = QPlainTextEdit()
+        self.edit.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
+        self.edit.setPlaceholderText(L("sni_list_hint"))
+        self.edit.setFixedHeight(110)
+        self.edit.setPlainText(S.sni_list)
+        self.edit.setEnabled(enabled)
+        self.edit.textChanged.connect(self.changed)
+        v.addWidget(self.edit)
+        self.info = label("", "hint", True)
+        v.addWidget(self.info)
+        self.show_info()
+
+    def show_info(self):
+        text = self.edit.toPlainText()
+        good, bad = core.sni_names(text), core.sni_invalid(text)
+        if not good:
+            msg, err = L("sni_empty"), True
+        elif bad:
+            msg, err = L("sni_invalid", t=", ".join(bad)), True
+        elif len(good) == 1:
+            msg, err = L("sni_one_note"), False
+        else:
+            msg, err = L("sni_many_note", n=len(good)), False
+        self.edit.setProperty("bad", "true" if (bad or not good) else "false")
+        self.edit.style().unpolish(self.edit)
+        self.edit.style().polish(self.edit)
+        self.info.setObjectName("err" if err else "hint")
+        self.info.style().unpolish(self.info)
+        self.info.style().polish(self.info)
+        self.info.setText(msg)
+
+    def changed(self):
+        if self._enabled:
+            S.set(sni_list=self.edit.toPlainText())
+        self.show_info()
+
+
 class HomePage(QWidget):
     pinged = pyqtSignal(object)
 
@@ -493,6 +569,8 @@ class HomePage(QWidget):
         self.panel_l.setSpacing(12)
         for w in (self.seg_fam, self.summary, self.hint, self.panel):
             sv.addWidget(w)
+        self.fx_chip = FxSummaryChip()      # email + data left of the active Firefox account (hidden on other routes)
+        v.addWidget(self.fx_chip)
         v.addSpacing(4)
         v.addWidget(self.setup)
 
@@ -546,11 +624,20 @@ class HomePage(QWidget):
         for key, (lab, _) in self.st.items():
             lab.setText(L(key))
         fam = core.route_of(S).family
-        self.seg_fam.set_items([("aether", L("core_aether")), ("psiphon", L("core_psiphon")), ("tor", L("core_tor"))], fam, self.idle)
+        self.seg_fam.set_items([("aether", L("core_aether")), ("psiphon", L("core_psiphon")), ("tor", L("core_tor")), ("firefox", L("core_firefox"))], fam, self.idle)
         self.build_panel()
         self.update_all()
 
+    def on_fx_summary(self, sm):
+        self.fx_chip.set_summary(sm)
+        self.update_fx_chip()
+
+    def update_fx_chip(self):
+        if not core.uses_firefox(core.cfg()):
+            self.fx_chip.hide()
+
     def update_all(self):
+        self.update_fx_chip()
         ph, idle = self.ctl.phase, self.idle
         live = ph == "connected"
         c = pal()
@@ -658,7 +745,7 @@ class HomePage(QWidget):
         pick_route = lambda x: self.put(route=x)
         route = lambda keys: field(L("route"), Chips([(k, ROUTE_LABEL[k]) for k in keys], r.name, pick_route))
         if r.family == "aether":
-            add(route(("aether", "aether_psiphon", "aether_tor")))
+            add(route(("aether", "aether_psiphon", "aether_tor", "aether_firefox")))
             if r.name == "aether_psiphon":
                 add(field(L("region"), RegionRow(self.pick_region)))
             add(field(L("protocol"), Chips(core.PROTOCOLS, S.protocol, lambda x: self.put(protocol=x))))
@@ -668,12 +755,26 @@ class HomePage(QWidget):
             add(route(("psiphon_only", "psiphon_reverse")))
             add(field(L("region"), RegionRow(self.pick_region)))
             add(field(L("psiphon_mode"), Chips([("auto", L("auto")), ("cdn", "CDN")], S.psiphon_mode, lambda x: self.put(psiphon_mode=x))))
+        elif r.family == "firefox":
+            pass    # one route only; the server choice is added below
         else:
             add(route(("tor_only", "tor_reverse")))
             add(field(L("bridges"), Chips([("auto", L("auto")), ("always", L("always")), ("never", L("never")),
                                            ("custom", L("bridges_custom"))], S.tor_bridges, lambda x: self.put(tor_bridges=x))))
             if S.tor_bridges == "custom":
                 add(BridgeEditor(self.idle))
+        if r.usesFirefox:
+            add(field(L("fx_server"), Chips([("auto", L("fx_mode_auto")), ("fast", L("fx_mode_fast")), ("pick", L("fx_mode_pick"))],
+                                            S.fx_mode, lambda x: self.put(fx_mode=x))))
+            if S.fx_mode == "pick":
+                add(field(L("fx_location"), FxCountryRow(self.pick_fx_country, self.idle)))
+            else:
+                add(label(L("fx_mode_%s_hint" % S.fx_mode), "hint", True))
+
+    def pick_fx_country(self):
+        if self.idle:
+            from fx_locations_ui import FxLocationSheet
+            FxLocationSheet(self.win, S.fx_country, lambda cc: self.put(fx_country=cc)).exec()
 
     def put(self, **kw):
         if self.idle:
@@ -683,7 +784,7 @@ class HomePage(QWidget):
 
     def set_family(self, fam):
         if core.route_of(S).family != fam:
-            self.put(route={"aether": "aether", "psiphon": "psiphon_only", "tor": "tor_only"}[fam])
+            self.put(route={"aether": "aether", "psiphon": "psiphon_only", "tor": "tor_only", "firefox": "firefox"}[fam])
 
     def toggle_panel(self):
         self._panel_open = not self._panel_open
@@ -759,10 +860,12 @@ SECTIONS = (   # key, title (i18n key), icon
     ("tor", "sec_tor", "lock"),
     ("advanced", "sec_advanced", "code"),
     ("lan", "sec_lan", "share"),
+    ("firefox", "sec_firefox", "globe"),
 )
 
 
 class SettingsPage(QWidget):
+    fx_ping_done = pyqtSignal(bool)
     """Settings as a list of buttons (General, Aether core, Routing, ...). A tap opens that section on its own page;
     Clear cache is the last button of the list and works with one tap."""
 
@@ -774,6 +877,8 @@ class SettingsPage(QWidget):
         self.scroll = None
         self.section = None      # None = the list of sections
         self._note = ""
+        self._fx_ping = ""       # "", "busy" or an i18n key of the last delay-test result
+        self.fx_ping_done.connect(self._on_fx_ping)
 
     # ---- navigation
     def open_section(self, name):
@@ -789,6 +894,8 @@ class SettingsPage(QWidget):
         """Called when the page is opened from Home: always start on the list."""
         self.section = None
         self._note = ""
+        if self._fx_ping != "busy":
+            self._fx_ping = ""
         self.scroll = None
 
     def put(self, key, value, rebuild=False):
@@ -800,6 +907,72 @@ class SettingsPage(QWidget):
         elif rebuild:
             self.build()
             self.win.home.refresh()
+
+    def fx_service(self):
+        """Lazily created bridge + accounts service for the Firefox account sheet."""
+        return self.win.fx_bridge, self.win.fx_svc
+
+    def open_fx_accounts(self):
+        from fx_accounts_ui import FxAccountsSheet
+        b, svc = self.fx_service()
+        FxAccountsSheet(self.win, b, svc, usage=self.win.fx_usage).exec()
+
+    def pick_fx_country(self):
+        from fx_locations_ui import FxLocationSheet
+        FxLocationSheet(self.win, S.fx_country, lambda cc: self.put("fx_country", cc, True)).exec()
+
+    def run_fx_ping(self):
+        """Delay test of every Firefox location (needs the running tunnel; the core answers 409 when it is off)."""
+        sess = core.Fx.session
+        if self._fx_ping == "busy":
+            return
+        if sess is None or not sess.alive:
+            self._fx_ping = "fx_ping_need_connect"
+            self.build()
+            return
+        self._fx_ping = "busy"
+        self.build()
+
+        def work():
+            try:
+                ok = bool(core.Fx.with_api(lambda c: c.ping_locations()))
+            except Exception:
+                ok = False
+            self.fx_ping_done.emit(ok)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_fx_ping(self, ok):
+        self._fx_ping = "fx_ping_done" if ok else "fx_ping_failed"
+        if self.section == "firefox":
+            self.build()
+
+    def build_firefox(self, new_card, chips, switch, number, action):
+        g = new_card()
+        action(g, "lock", L("fx_account_card"), self.open_fx_accounts, chevron=True)
+        g.addWidget(label(L("fx_account_card_hint"), "hint", True))
+        g = new_card()
+        chips(g, L("fx_server"), "fx_mode", [("auto", L("fx_mode_auto")), ("fast", L("fx_mode_fast")), ("pick", L("fx_mode_pick"))])
+        g.addWidget(label(L("fx_mode_%s_hint" % S.fx_mode), "hint", True))
+        if S.fx_mode == "pick":
+            g.addWidget(FxCountryRow(self.pick_fx_country))
+        g = new_card()
+        chips(g, L("transport"), "fx_transport", [("h2", "HTTP/2 (TCP)"), ("h3", "HTTP/3 (QUIC)")])
+        chips(g, L("ipv"), "fx_ip_version", [("auto", L("auto")), ("ipv4", "IPv4"), ("ipv6", "IPv6")])
+        switch(g, L("fx_fallback"), "fx_fallback")
+        g.addWidget(label(L("fx_fallback_note"), "hint", True))
+        number(g, L("fx_ping_fails"), "fx_ping_fails", 1, 20)
+        number(g, L("fx_alert_percent"), "fx_alert_percent", 0, 100)
+        g.addWidget(label(L("fx_http_note"), "hint", True))
+        g = new_card()
+        busy = self._fx_ping == "busy"
+        action(g, "refresh", L("fx_pinging" if busy else "fx_ping_all"), self.run_fx_ping, enabled=not busy)
+        if self._fx_ping and not busy:
+            g.addWidget(label(L(self._fx_ping), "hint", True))
+        g = new_card()   # credit + license note (GPL-3.0 core inside an AGPL-3.0 app; unofficial, Mozilla trademark)
+        g.addWidget(label(L("fx_credit_title"), "gtitle"))
+        g.addWidget(label(L("fx_credit_text"), "hint", True))
+        g.addWidget(label(L("fx_core_credit"), "hint", True))
+        g.addWidget(label(L("fx_license_note"), "hint", True))
 
     def build(self, reset=False):
         keep = 0 if (reset or not self.scroll) else self.scroll.verticalScrollBar().value()
@@ -925,6 +1098,12 @@ class SettingsPage(QWidget):
             g = new_card()
             chips(g, L("protocol"), "protocol", core.PROTOCOLS)
             chips(g, L("transport"), "carrier", [("h3", "HTTP/3 (QUIC)"), ("h2", "HTTP/2 (TCP)")], False)
+            if S.protocol in ("masque", "mim"):
+                chips(g, L("sni_mode"), "sni_mode", [("auto", L("sni_auto")), ("base", L("sni_base")), ("custom", L("sni_custom"))], False)
+                if S.sni_mode == "custom":
+                    g.addWidget(SniEditor(True))
+                else:
+                    g.addWidget(label(L("sni_base_note" if S.sni_mode == "base" else "sni_auto_note"), "hint", True))
             chips(g, L("scan"), "scan", [(x, x) for x in ("turbo", "balanced", "thorough", "verified", "ironclad")], False)
             chips(g, L("noize"), "noize", [("default", L("default"))] + [(x, x) for x in ("off", "light", "firewall", "balanced", "gfw", "aggressive")], False)
             chips(g, L("ipv"), "ip_version", [("4", "IPv4"), ("6", "IPv6"), ("dual", "IPv4 + IPv6")], False)
@@ -963,6 +1142,9 @@ class SettingsPage(QWidget):
             number(g, L("mtu"), "mtu", 1280, 9000)
             chips(g, L("stack"), "tun_stack", [("mixed", "mixed"), ("system", "system"), ("gvisor", "gVisor")], False)
             action(g, "logs", L("open_logs"), self.win.open_logs)
+
+        elif sec == "firefox":
+            self.build_firefox(new_card, chips, switch, number, action)
 
         elif sec == "lan":
             g = new_card()
@@ -1229,7 +1411,7 @@ class AboutPage(QWidget):
         lic, ll = card((16, 16, 16, 16), 10)
         ll.addWidget(label(L("license_title"), "gtitle"))
         ll.addWidget(label(L("license_text"), "sub", True))
-        credits = QLabel("github.com/CluvexStudio/Aether\ngithub.com/SagerNet/sing-box\nwintun.net")
+        credits = QLabel("github.com/CluvexStudio/Aether\ngithub.com/SagerNet/sing-box\nwintun.net\ngithub.com/armanlife/arman-vpn-client")
         credits.setLayoutDirection(Qt.LayoutDirection.LeftToRight)
         credits.setStyleSheet(f"font-family:Consolas,monospace;font-size:12px;color:{c['sub']};")
         ll.addWidget(credits)
@@ -1269,9 +1451,20 @@ class MainWindow(QWidget):
 
         self.stack = QStackedWidget()
         outer.addWidget(self.stack)
+        self.fx_bridge = FxBridge(self)       # one account service shared by Home, Settings and the tray
+        self.fx_svc = self.fx_bridge.service()
         self.home, self.settings, self.logs, self.about = HomePage(self), SettingsPage(self), LogsPage(self), AboutPage(self)
         for pg in (self.home, self.settings, self.logs, self.about):
             self.stack.addWidget(pg)
+
+        self.fx_bridge.summary.connect(self.home.on_fx_summary)
+        self.fx_bridge.summary.connect(self.on_fx_summary)
+        self.fx_usage = fx_usage.FxUsage(os.path.join(os.path.dirname(core.FX_DATA_DIR), "fx_usage.json"))
+        self._fx_last_sample = float("-inf")   # monotonic time of the last usage sample (see on_fx_accounts)
+        self.fx_bridge.accounts.connect(self.on_fx_accounts)
+        self.fx_poller = FxPoller(self.fx_svc, enabled=lambda: core.uses_firefox(core.cfg()) and self.ctl.phase == "connected",
+                                  parent=self)
+        QTimer.singleShot(0, self.fx_poller.start)
 
         # tray
         self.tray = QSystemTrayIcon(self.icon, self)
@@ -1396,6 +1589,28 @@ class MainWindow(QWidget):
         else:
             self._restart = True
 
+    def on_fx_accounts(self, accounts, _threshold=0.0):
+        """Usage sample + low-data / account-changed balloons. Only while connected through Firefox VPN
+        (the data drop between samples is the use of this session). Failures never reach the UI."""
+        try:
+            cfg = core.cfg()
+            if not (core.uses_firefox(cfg) and self.ctl.phase == "connected" and accounts):
+                return
+            now = time.monotonic()
+            if now - self._fx_last_sample < FX_SAMPLE_MIN_SECONDS:   # refresh/enable/move re-emit: skip
+                return
+            self._fx_last_sample = now
+            pct = int(getattr(cfg, "fx_alert_percent", 0) or 0)
+            ev = self.fx_usage.record(accounts, pct, notify_switch=True)
+            for title, text in fx_usage.notice_texts(ev, lambda k, **kw: L(k, **kw), pct):
+                self.tray.showMessage(title, text, self.icon, 6000)
+        except Exception as e:
+            print("fx usage:", e)
+
+    def on_fx_summary(self, sm):
+        base = "8 VPN"
+        self.tray.setToolTip(tray_tooltip(base, sm) if core.uses_firefox(core.cfg()) else base)
+
     def show_window(self):
         self.showNormal()
         self.raise_()
@@ -1406,6 +1621,7 @@ class MainWindow(QWidget):
 
     def quit_app(self):
         self.hide()            # the window disappears at once; the cores are stopped right after
+        self.fx_poller.stop()
         self.tray.hide()
         self.ctl.shutdown()    # runs once; the later calls (aboutToQuit, main) return immediately
         core.restore_system_proxy()

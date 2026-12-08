@@ -2,9 +2,11 @@
 
     core/aether.exe, core/pt/...   (whole Aether folder: Psiphon and Tor transports live in pt/)
     core/sing-box.exe
+    core/fxcore.exe                (Firefox VPN core, built by the workflow's fxcore job)
     core/wintun.dll
     core/versions.txt
 """
+import hashlib
 import json
 import os
 import shutil
@@ -12,9 +14,14 @@ import sys
 import urllib.request
 import zipfile
 
-AETHER_REF = os.environ.get("AETHER_REF", "v2.4.0")
+AETHER_REF = os.environ.get("AETHER_REF", "v2.4.8")
 SINGBOX_VERSION = os.environ.get("SINGBOX_VERSION", "1.13.21")
 WINTUN_VERSION = os.environ.get("WINTUN_VERSION", "0.14.1")
+
+# fxcore.exe is cross-built by the workflow's "fxcore" job and downloaded to ./fxcore-dist
+# (fxcore.exe + fxcore.exe.sha256 + fxcore.ref). FXCORE_EXE can point somewhere else for local builds.
+# Set FXCORE_OPTIONAL=1 to continue without it (local development only).
+FXCORE_REF_LABEL = os.environ.get("FXCORE_REF_LABEL", "")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE, DL = os.path.join(ROOT, "core"), os.path.join(ROOT, "dl")
@@ -71,6 +78,42 @@ def aether_asset_url():
     return base
 
 
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def place_fxcore():
+    """Copies fxcore.exe into core/ after checking it is a Windows exe and matches its .sha256 file.
+    Returns (sha256, source ref) or None when it is missing and FXCORE_OPTIONAL=1."""
+    src = os.environ.get("FXCORE_EXE") or os.path.join(ROOT, "fxcore-dist", "fxcore.exe")
+    if not os.path.isfile(src):
+        if os.environ.get("FXCORE_OPTIONAL") == "1":
+            print(f"WARNING: {src} not found - continuing without fxcore.exe (FXCORE_OPTIONAL=1)")
+            return None
+        raise SystemExit(f"fxcore.exe not found at {src} (the workflow's fxcore job builds it; "
+                         "set FXCORE_EXE to a local build, or FXCORE_OPTIONAL=1 to skip)")
+    with open(src, "rb") as f:
+        if f.read(2) != b"MZ":
+            raise SystemExit(f"{src} is not a Windows executable")
+    got = sha256_of(src)
+    sidecar = src + ".sha256"
+    if os.path.isfile(sidecar):
+        want = open(sidecar, encoding="utf-8").read().split()[0].strip().lower()
+        if want != got:
+            raise SystemExit(f"fxcore.exe sha256 mismatch: expected {want}, got {got}")
+    else:
+        print("note: no fxcore.exe.sha256 next to the exe, hash not verified")
+    ref_file = os.path.join(os.path.dirname(src), "fxcore.ref")
+    ref = open(ref_file, encoding="utf-8").read().strip() if os.path.isfile(ref_file) else FXCORE_REF_LABEL
+    shutil.copy2(src, os.path.join(CORE, "fxcore.exe"))
+    print(f"fxcore.exe placed ({os.path.getsize(src)} bytes, sha256 {got[:16]}..., {ref or 'ref unknown'})")
+    return got, ref
+
+
 def main():
     shutil.rmtree(CORE, ignore_errors=True)
     shutil.rmtree(DL, ignore_errors=True)
@@ -92,8 +135,11 @@ def main():
     if not wt:
         raise SystemExit("wintun.dll (amd64) not found")
     shutil.copy2(wt[0], os.path.join(CORE, "wintun.dll"))
+    fx = place_fxcore()
     with open(os.path.join(CORE, "versions.txt"), "w", encoding="utf-8") as f:
         f.write(f"aether={AETHER_REF}\nsingbox={SINGBOX_VERSION}\nwintun={WINTUN_VERSION}\n")
+        if fx:
+            f.write(f"fxcore={fx[1]}\nfxcore_sha256={fx[0]}\n")
 
     print("\ncore/ now contains:")
     for d, _, fs in os.walk(CORE):

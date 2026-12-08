@@ -26,7 +26,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from gateway import ShareGateway
 
 APP_NAME = "8VPN"
-VERSION = "7.8.1"
+VERSION = "8.8"
 TELEGRAM = "https://t.me/Clubapp8"
 
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
@@ -54,6 +54,8 @@ SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 PROXY_BACKUP = os.path.join(DATA_DIR, "proxy_backup.json")
 
 AETHER_EXE = os.path.join(CORE_DIR, "aether.exe")
+FXCORE_EXE = os.path.join(CORE_DIR, "fxcore.exe")
+FX_DATA_DIR = os.path.join(DATA_DIR, "firefox")      # fxcore data folder: %APPDATA%\\8VPN\\firefox
 SINGBOX_EXE = os.path.join(CORE_DIR, "sing-box.exe")
 WINTUN_DLL = os.path.join(CORE_DIR, "wintun.dll")
 
@@ -80,6 +82,8 @@ DEFAULTS = {
     "tor_bridges": "auto",       # auto | always | never | custom
     "tor_custom_bridges": "",    # your own bridge lines, one per line (obfs4 / webtunnel / plain)
     "carrier": "h2",             # MASQUE transport: h2 | h3
+    "sni_mode": "custom",        # MASQUE server name: auto (core picks the best) | base (www.cloudflare.com) | custom
+    "sni_list": "chatgpt.com",   # custom mode: any number of names, one per line (or comma separated)
     "scan": "turbo",
     "noize": "default",
     "ip_version": "4",           # 4 | 6 | dual
@@ -118,9 +122,17 @@ DEFAULTS = {
     "hide_on_close": False,      # False: the X button quits the app completely
     "split_mode": "off",         # off | include | exclude (VPN mode, by program name)
     "split_apps": "",            # comma separated program names, e.g. chrome.exe, telegram.exe
+    # Firefox VPN (Mozilla's servers; own core: fxcore.exe)
+    "fx_mode": "auto",           # auto (Mozilla's recommended server) | fast (lowest delay) | pick (a country)
+    "fx_country": "",            # country code, used when fx_mode is "pick"
+    "fx_transport": "h2",        # h2 (HTTP/2) | h3 (HTTP/3, QUIC)
+    "fx_ip_version": "auto",     # IP version used to reach Mozilla: auto | ipv4 | ipv6
+    "fx_fallback": True,         # Firefox alone cannot reach Mozilla: try again through Aether
+    "fx_ping_fails": 5,          # Firefox routes: failed probes in a row before the link counts as dead
+    "fx_alert_percent": 90,      # alert when an account used this share of its data (0 = alerts off)
     "schema": 0,
 }
-SCHEMA = 5
+SCHEMA = 6
 
 PROTOCOLS = [
     ("wg", "WireGuard"),
@@ -132,12 +144,18 @@ PROTOCOLS = [
 
 
 TOR_PORT, PSIPHON_PORT = 1820, 1821
+AETHER_FX_PORT = 1823   # internal SOCKS5 port of Aether when it feeds the Firefox core (Aether -> Firefox); loopback only
 
 
 class Route:
-    def __init__(self, name, family, psiphon, tor, no_warp, reverse, label):
+    def __init__(self, name, family, psiphon, tor, no_warp, reverse, label, uses_firefox=0):
         self.name, self.family, self.psiphon, self.tor = name, family, psiphon, tor
         self.no_warp, self.reverse, self.label = no_warp, reverse, label
+        self.uses_firefox = uses_firefox
+
+    @property
+    def usesFirefox(self):          # same name as the Android Route.usesFirefox
+        return bool(self.uses_firefox)
 
     @property
     def slow(self):
@@ -152,6 +170,9 @@ ROUTES = {r.name: r for r in (
     Route("psiphon_reverse", "psiphon", 1, 0, 0, 1, "Psiphon → Aether"),
     Route("tor_only", "tor", 0, 1, 1, 0, "Tor only"),
     Route("tor_reverse", "tor", 0, 1, 0, 1, "Tor → Aether"),
+    # Firefox VPN: its own core, never chained with Psiphon / Tor. "aether_firefox" = Aether feeds fxcore (-upstream).
+    Route("firefox", "firefox", 0, 0, 1, 0, "Firefox VPN", 1),
+    Route("aether_firefox", "aether", 0, 0, 0, 0, "Aether → Firefox", 1),
 )}
 
 
@@ -166,7 +187,30 @@ def exit_port(s) -> int:
         return PSIPHON_PORT
     if r.name == "aether_tor":
         return TOR_PORT
-    return s.socks_port
+    return s.socks_port      # firefox / aether_firefox: fxcore's own SOCKS5 listens on socks_port (the exit)
+
+
+def uses_firefox(s) -> bool:
+    return route_of(s).uses_firefox == 1
+
+
+def fx_country_arg(s) -> str:
+    """What fxcore's -country flag gets: "" = recommended, "fastest", or a 2-letter country code."""
+    if s.fx_mode == "fast":
+        return "fastest"
+    if s.fx_mode == "pick":
+        c = (s.fx_country or "").strip().upper()
+        return c if len(c) == 2 and c.isalpha() else ""
+    return ""
+
+
+def inner_ports(s) -> set:
+    """Extra internal loopback ports the route needs besides socks_port / exit_port (Aether feeding fxcore;
+    also Firefox alone when fx_fallback may start Aether)."""
+    r = route_of(s)
+    if r.name == "aether_firefox" or (r.name == "firefox" and s.fx_fallback):
+        return {AETHER_FX_PORT}
+    return set()
 
 
 class Eff:
@@ -213,7 +257,8 @@ class Settings:
           3: connection tuning back to the Android 3.8 defaults (MASQUE over HTTP/2, 3 attempts, 3 failed
              pings, fresh scan after a drop)
           4: TUN stack back to the new default (mixed) - gVisor was the old default and is slower
-          5: mixed stays the TUN stack (system TCP + gVisor UDP: the fastest one on Windows)"""
+          5: mixed stays the TUN stack (system TCP + gVisor UDP: the fastest one on Windows)
+          6: Firefox VPN settings (fx_*) appear; nothing is reset, missing keys already hold their defaults"""
         d = self.d
         old = d.get("schema", 0)
         if old < SCHEMA:
@@ -259,15 +304,33 @@ class Settings:
             d["split_mode"] = "off"
         if d["tun_stack"] not in ("mixed", "system", "gvisor"):
             d["tun_stack"] = DEFAULTS["tun_stack"]
+        if d["fx_mode"] not in ("auto", "fast", "pick"):
+            d["fx_mode"] = DEFAULTS["fx_mode"]
+        if d["fx_transport"] not in ("h2", "h3"):
+            d["fx_transport"] = DEFAULTS["fx_transport"]
+        if d["fx_ip_version"] not in ("auto", "ipv4", "ipv6"):
+            d["fx_ip_version"] = DEFAULTS["fx_ip_version"]
+        d["fx_country"] = d["fx_country"].strip().upper()[:2]
+        if d["fx_mode"] == "pick" and len(d["fx_country"]) != 2:
+            d["fx_mode"] = "auto"
+        for k in ("fx_ping_fails", "fx_alert_percent"):
+            if isinstance(d[k], bool) or not isinstance(d[k], int):
+                d[k] = DEFAULTS[k]
+        d["fx_ping_fails"] = max(1, min(20, d["fx_ping_fails"]))
+        d["fx_alert_percent"] = max(0, min(100, d["fx_alert_percent"]))
         if d["tor_bridges"] not in ("auto", "always", "never", "custom"):
             d["tor_bridges"] = "auto"
+        if d["sni_mode"] not in ("auto", "base", "custom"):
+            d["sni_mode"] = DEFAULTS["sni_mode"]
         taken = (d["socks_port"], d["http_port"], TOR_PORT, PSIPHON_PORT)
         if not (1024 <= d["share_all_port"] <= 65535) or d["share_all_port"] in taken:
             d["share_all_port"] = next(p for p in (1830, 1831, 1832, 1833) if p not in taken)
 
     def tries(self): return max(1, min(999, self.max_tries))
     def retry_s(self): return max(0.1, min(60.0, self.retry_delay_ms / 1000))
-    def ping_limit(self): return max(1, min(20, self.ping_fails))
+    def ping_limit(self):
+        n = self.fx_ping_fails if route_of(self).uses_firefox else self.ping_fails
+        return max(1, min(20, n))
     def ping_every(self): return max(1, min(60, self.ping_interval))
     def mtu_v(self): return max(1280, min(9000, self.mtu))
 
@@ -331,6 +394,8 @@ def http_bind(s) -> str:
 def http_on(s) -> bool:
     """The Aether HTTP proxy runs when it is switched on for this PC, for other devices, or both (two independent
     switches), and always in Proxy mode with the system proxy."""
+    if uses_firefox(s):   # fxcore has no HTTP listener (Android: !usesFirefox); the exit is SOCKS5 only
+        return False
     return bool(s.http_enabled or s.http_share or (s.mode == "proxy" and s.system_proxy))
 
 
@@ -392,6 +457,40 @@ def identity_restore(log=lambda m: None) -> bool:
 
 # ------------------------------------------------------------ custom Tor bridges
 _TOR_SUPPORTED = ("obfs4", "webtunnel")   # the app ships lyrebird only
+
+
+_SNI_SPLIT = re.compile(r"[,\n\r\t ;]+")
+
+
+def _sni_clean(v: str) -> str:
+    v = v.strip().lower()
+    for pre in ("https://", "http://"):
+        if v.startswith(pre):
+            v = v[len(pre):]
+    return v.split("/", 1)[0].rstrip(".")
+
+
+def sni_valid(n: str) -> bool:
+    """A domain name: labels of a-z, 0-9 and '-', at least two of them, and a last label with a letter (so no IPv4)."""
+    if len(n) > 253 or "." not in n:
+        return False
+    labels = n.split(".")
+    for l in labels:
+        if not l or len(l) > 63 or l.startswith("-") or l.endswith("-") or not re.fullmatch(r"[a-z0-9-]+", l):
+            return False
+    return any(c.isalpha() for c in labels[-1])
+
+
+def sni_names(text: str):
+    """The user's text as clean, valid, unique names (lower case, no scheme or path)."""
+    out = [_sni_clean(x) for x in _SNI_SPLIT.split(text or "")]
+    return list(dict.fromkeys(x for x in out if x and sni_valid(x)))
+
+
+def sni_invalid(text: str):
+    """Entries of the text that are not usable names (an IP address, a typo, ...)."""
+    out = [_sni_clean(x) for x in _SNI_SPLIT.split(text or "")]
+    return list(dict.fromkeys(x for x in out if x and not sni_valid(x)))
 
 
 def tor_lines(text: str):
@@ -531,8 +630,8 @@ def free_port(port: int, log=print) -> bool:
     return False
 
 
-CORE_PROCS = ("aether.exe", "sing-box.exe", "psiphon-tunnel-core.exe", "lyrebird.exe")
-HELPER_PROCS = ("aether.exe", "psiphon-tunnel-core.exe", "lyrebird.exe")   # everything except the TUN
+CORE_PROCS = ("aether.exe", "sing-box.exe", "psiphon-tunnel-core.exe", "lyrebird.exe", "fxcore.exe")
+HELPER_PROCS = ("aether.exe", "psiphon-tunnel-core.exe", "lyrebird.exe", "fxcore.exe")   # everything except the TUN
 
 
 def kill_leftovers(log=print, names=CORE_PROCS):
@@ -930,6 +1029,20 @@ def aether_args(s, fresh: bool, psi_slot: int = 0):
             if ep: a += ["--mim-outer", ep]
             if ep2: a += ["--mim-inner", ep2]
 
+        # Server name of the MASQUE ClientHello (MASQUE, and both hops of MASQUE-in-MASQUE).
+        #   auto   : the core tests its own list and uses the best name that passes (no flag)
+        #   base   : always www.cloudflare.com
+        #   custom : one name is sent as it is; several names replace the list that auto chooses from
+        if proto in ("masque", "mim"):
+            if s.sni_mode == "base":
+                a += ["--masque-sni", "base"]
+            elif s.sni_mode == "custom":
+                names = sni_names(s.sni_list)
+                if len(names) == 1:
+                    a += ["--masque-sni", names[0]]
+                elif len(names) > 1:
+                    a += ["--masque-sni", "auto", "--masque-sni-list", ",".join(names)]
+
         a += ["--scan", s.scan]
         if s.noize != "default":
             a += ["--noize", s.noize]
@@ -993,6 +1106,19 @@ def split_names(v: str):
     return list(dict.fromkeys(out))
 
 
+FX_DOH_BY_IP = {"1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112"}
+
+
+def singbox_dns_server(s, dns: str) -> dict:
+    """The resolver sing-box asks THROUGH the proxy (remote DNS). Aether / Psiphon / Tor carry any TCP port, so plain
+    DNS over TCP works. Mozilla's proxy only connects to the web ports (80, 443, 8080, 8443), so for the Firefox routes
+    the names are resolved over HTTPS (port 443) instead (SingBox.kt dnsServer). Resolvers that do not answer DoH on
+    their IP address are replaced by Cloudflare."""
+    if not uses_firefox(s):
+        return {"type": "tcp", "tag": "remote", "server": dns, "detour": "proxy"}
+    return {"type": "https", "tag": "remote", "server": dns if dns in FX_DOH_BY_IP else "1.1.1.1", "detour": "proxy"}
+
+
 def singbox_config(s, stack=None) -> dict:
     r = route_of(s)
     v6 = s.ip_version != "4" and not r.slow
@@ -1023,7 +1149,7 @@ def singbox_config(s, stack=None) -> dict:
     return {
         "log": {"level": "warn", "timestamp": True},
         "dns": {
-            "servers": [{"type": "tcp", "tag": "remote", "server": dns_server, "detour": "proxy"}],
+            "servers": [singbox_dns_server(s, dns_server)],
             "strategy": "prefer_ipv4" if v6 else "ipv4_only",
         },
         "inbounds": [{
@@ -1036,6 +1162,652 @@ def singbox_config(s, stack=None) -> dict:
         ],
         "route": {"auto_detect_interface": True, "find_process": True, "rules": rules, "final": "proxy"},
     }
+
+
+# ------------------------------------------------------- Firefox VPN core (fxcore.exe)
+FX_API_LIMIT = 4_000_000
+
+
+class FxResp:
+    """One answer of the fxcore private API."""
+
+    def __init__(self, code: int, data: bytes):
+        self.code, self.bytes = code, data
+
+    @property
+    def body(self) -> str:
+        return self.bytes.decode("utf-8", "replace")
+
+    @property
+    def ok(self) -> bool:
+        return 200 <= self.code <= 299
+
+    def json(self):
+        try:
+            return json.loads(self.body)
+        except Exception:
+            return None
+
+    def error_text(self) -> str:
+        """The core's own words for a refused request ({"error": "..."}), or ""."""
+        j = self.json()
+        return str(j.get("error", "")) if isinstance(j, dict) else ""
+
+
+class FxOp:
+    """Outcome of a request that answers only "done" or a reason; error == "" when the core could not be reached."""
+
+    def __init__(self, ok: bool, error: str = ""):
+        self.ok, self.error = ok, error
+
+    def __bool__(self):
+        return self.ok
+
+
+def _fx_op(r) -> FxOp:
+    if r is None:
+        return FxOp(False)
+    return FxOp(True) if r.ok else FxOp(False, r.error_text())
+
+
+class FxLocation:
+    def __init__(self, code, name, city="", recommended=False, ping_ms=0, ping_error=""):
+        self.code, self.name, self.city, self.recommended = code, name, city, recommended
+        self.ping_ms, self.ping_error = ping_ms, ping_error
+
+
+class FxAccountInfo:
+    def __init__(self, id="", email="", status="", reason="", used_percent=0.0, active=False, unlimited=False,
+                 limit_bytes=0, remaining_bytes=0, reset_date="", enabled=True, has_password=False):
+        self.id, self.email, self.status, self.reason = id, email, status, reason
+        self.used_percent, self.active, self.unlimited = used_percent, active, unlimited
+        self.limit_bytes, self.remaining_bytes, self.reset_date = limit_bytes, remaining_bytes, reset_date
+        self.enabled, self.has_password = enabled, has_password
+
+    @property
+    def needs_sign_in(self) -> bool:
+        return "reauth" in (self.status or "").lower()
+
+    def quota_text(self) -> str:
+        return fx_quota_text(self.unlimited, self.limit_bytes, self.remaining_bytes, self.reset_date)
+
+
+class FxSignIn:
+    """One sign-in as the core reports it; step is working, need_*, done, failed or cancelled."""
+
+    def __init__(self, id="", step="", message="", error="", error_code="", captcha=""):
+        self.id, self.step, self.message = id, step, message
+        self.error, self.error_code, self.captcha = error, error_code, captcha
+
+    @property
+    def finished(self) -> bool:
+        return self.step in ("done", "failed", "cancelled")
+
+    @property
+    def waits_for_person(self) -> bool:
+        return self.step.startswith("need_")
+
+
+def _gb(b) -> str:
+    return f"{b / 1073741824:.1f} GB"
+
+
+def fx_quota_text(unlimited, limit, remaining, reset) -> str:
+    """"12.3 GB / 50.0 GB · 2026-01-31", "Unlimited", or "" when Mozilla has not reported the data yet."""
+    if unlimited:
+        return "Unlimited"
+    if limit <= 0:
+        return ""
+    return f"{_gb(max(0, remaining))} / {_gb(limit)}" + (f" · {reset}" if reset else "")
+
+
+def _fx_sign_in_of(r) -> "FxSignIn | None":
+    if r is None:
+        return None
+    o = r.json()
+    if not isinstance(o, dict):
+        return None
+    if not r.ok:
+        return FxSignIn("", "failed", "", str(o.get("error") or "error"), "", "")
+    return FxSignIn(str(o.get("id", "")), str(o.get("step", "")), str(o.get("message", "")),
+                    str(o.get("error", "")), str(o.get("error_code", "")), str(o.get("captcha", "")))
+
+
+class FxBackupAccount:
+    def __init__(self, email="", has_password=False, exists=False):
+        self.email, self.has_password, self.exists = email, has_password, exists
+
+
+class FxBackupPeek:
+    """Which accounts a backup file holds (backup_inspect); ok False + error == "" means the core was unreachable."""
+
+    def __init__(self, ok: bool, accounts=None, error: str = ""):
+        self.ok, self.accounts, self.error = ok, accounts or [], error
+
+
+class FxBackupDone:
+    def __init__(self, ok: bool, added: int = 0, updated: int = 0, error: str = ""):
+        self.ok, self.added, self.updated, self.error = ok, added, updated, error
+
+
+def _qid(x) -> str:
+    """An id as one URL path segment."""
+    from urllib.parse import quote
+    return quote(str(x), safe="")
+
+
+class FirefoxCore:
+    """Runs fxcore.exe (the Firefox VPN core) as a child process; port of FirefoxCore.kt.
+
+    The core listens as a SOCKS5 proxy on <socks_bind>:<socks_port>. Its private API listens on a random
+    loopback port (the FXCORE_READY line says which) and wants the token from <data-dir>/local-api.token
+    in the X-Local-Token header. stdin must stay open: closing it is how the core is told to stop."""
+
+    def __init__(self, data_dir: str = None, exe: str = None, log=print):
+        self.data_dir = data_dir or FX_DATA_DIR
+        self.exe = exe or FXCORE_EXE
+        self.log = log
+        self.proc = None
+        self.addr = None          # "127.0.0.1:port" of the private API
+        self.token = None
+        self._lock = threading.Lock()
+
+    # -------------------------------------------------------------- state
+    @property
+    def alive(self) -> bool:
+        p = self.proc
+        return p is not None and p.poll() is None
+
+    @property
+    def api_ready(self) -> bool:
+        return self.addr is not None and self.token is not None
+
+    # ------------------------------------------------------------- start
+    def build_args(self, s, off: bool = False, upstream: str = None) -> list:
+        a = [self.exe, "-data-dir", self.data_dir,
+             "-listen", f"{socks_bind(s)}:{s.socks_port}",
+             "-country", fx_country_arg(s),
+             "-transport", "h2" if upstream else s.fx_transport,
+             "-ip-version", s.fx_ip_version]
+        if off:
+            a.append("-off")
+        if upstream:
+            a += ["-upstream", upstream]
+        return a
+
+    def start(self, s, off: bool = False, upstream: str = None):
+        """Starts the core. With off=True it only manages accounts and locations: the proxy stays closed and
+        nothing connects to Mozilla until an account signs in. upstream = "127.0.0.1:port" of a SOCKS5 exit."""
+        if not os.path.isfile(self.exe):
+            raise FileNotFoundError(self.exe)
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.addr = self.token = None
+        # A token left by an earlier run must never be mistaken for this run's.
+        try:
+            os.remove(os.path.join(self.data_dir, "local-api.token"))
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            self.log(f"fxcore: could not remove the old token: {e}")
+        args = self.build_args(s, off, upstream)
+        self.log("exec: firefox core " + " ".join(args[1:]))
+        kw = {}
+        if IS_WIN:
+            kw["creationflags"] = NO_WINDOW
+        env = dict(os.environ)
+        env["HOME"] = self.data_dir
+        self.proc = p = subprocess.Popen(
+            args, cwd=self.data_dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, **kw)
+        threading.Thread(target=self._pump, args=(p,), daemon=True, name="firefox-log").start()
+
+    def _pump(self, p):
+        try:
+            for raw in iter(p.stdout.readline, b""):
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if line.startswith("FXCORE_READY "):
+                    a = line[len("FXCORE_READY "):].strip()
+                    self.token = self._read_token()
+                    self.addr = a
+                elif line:
+                    self.log(line)
+        except Exception:
+            pass
+        try:
+            code = p.wait(timeout=3)
+        except Exception:
+            code = None
+        self.log(f"firefox core exited (code {code if code is not None else 'unknown'})")
+
+    def _read_token(self):
+        f = os.path.join(self.data_dir, "local-api.token")
+        for _ in range(20):
+            try:
+                with open(f, "r", encoding="utf-8") as fh:
+                    t = fh.read().strip()
+                if t:
+                    return t
+            except OSError:
+                pass
+            time.sleep(0.1)
+        return None
+
+    def await_api(self, timeout: float = 20.0) -> bool:
+        """Waits until the API address and token are known; False when the process died or timeout passed."""
+        end = time.time() + timeout
+        while time.time() < end:
+            if self.api_ready:
+                return True
+            if not self.alive:
+                return False
+            time.sleep(0.15)
+        return self.api_ready
+
+    # -------------------------------------------------------------- stop
+    def stop(self, grace: float = 1.5, fast: bool = False):
+        """Closing stdin stops the core cleanly (Windows has no SIGTERM); terminate() / kill() are the fallbacks.
+        fast=True ends it at once (TerminateProcess, no grace period) like the other cores: used when the
+        session ends, so disconnecting / quitting is not slowed down by the clean shutdown."""
+        p, self.proc = self.proc, None
+        self.addr = self.token = None
+        if p is None:
+            return
+        if fast:
+            try:
+                if p.poll() is None:
+                    kids = []
+                    try:
+                        import psutil
+                        kids = psutil.Process(p.pid).children(recursive=True)
+                    except Exception:
+                        pass
+                    p.kill()
+                    for k in kids:
+                        try:
+                            k.kill()
+                        except Exception:
+                            pass
+                    p.wait(timeout=2)   # a new core must never meet the old one's lock or port
+            except Exception:
+                pass
+            return
+        try:
+            if p.stdin:
+                p.stdin.close()
+        except Exception:
+            pass
+        try:
+            p.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            p.terminate()
+            p.wait(timeout=2)
+        except Exception:
+            try:
+                p.kill()
+                # a new core must never meet the old one's lock or port
+                p.wait(timeout=2)
+            except Exception:
+                pass
+
+    # --------------------------------------------------------------- API
+    def call(self, method: str, path: str, body=None, timeout: float = 15.0, limit: int = FX_API_LIMIT):
+        """One HTTP request to the core's private API ("/api" + path); None when it cannot be reached."""
+        a, t = self.addr, self.token
+        if not a or not t:
+            return None
+        import http.client
+        host, _, port = a.rpartition(":")
+        try:
+            conn = http.client.HTTPConnection(host, int(port), timeout=timeout)
+        except ValueError:
+            return None
+        try:
+            headers = {"X-Local-Token": t, "Accept": "application/json", "Connection": "close"}
+            payload = None
+            if method != "GET":
+                payload = json.dumps(body if body is not None else {}).encode("utf-8")
+                headers["Content-Type"] = "application/json"
+            conn.request(method, "/api" + path, body=payload, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read(limit)
+            return FxResp(resp.status, data)
+        except Exception:
+            return None
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    def status(self):
+        r = self.call("GET", "/status", timeout=8)
+        return r.json() if r is not None and r.ok else None
+
+    def locations(self):
+        """List of FxLocation, or None when the core cannot be reached."""
+        r = self.call("GET", "/locations", timeout=45)
+        j = r.json() if r is not None and r.ok else None
+        if not isinstance(j, dict) or not isinstance(j.get("locations"), list):
+            return None
+        out = []
+        for o in j["locations"]:
+            if not isinstance(o, dict):
+                continue
+            code = str(o.get("code", "")).upper()
+            if len(code) == 2:
+                out.append(FxLocation(code, str(o.get("name") or code), str(o.get("city", "")),
+                                      bool(o.get("recommended")), int(o.get("ping_ms") or 0),
+                                      str(o.get("ping_error", ""))))
+        return out
+
+    def ping_locations(self) -> bool:
+        """Measures the delay of every location through the running tunnel (the core answers 409 when it is off)."""
+        r = self.call("POST", "/locations/ping", {"fresh": True}, timeout=150)
+        return r is not None and r.ok
+
+    def account_list(self):
+        """(accounts, threshold_percent) or None."""
+        r = self.call("GET", "/accounts")
+        j = r.json() if r is not None and r.ok else None
+        if not isinstance(j, dict):
+            return None
+        thr = float(j.get("switch_threshold_percent", 95.0) or 95.0)
+        out = []
+        for o in j.get("accounts") or []:
+            if not isinstance(o, dict):
+                continue
+            u = o.get("usage") if isinstance(o.get("usage"), dict) else {}
+            reset = str(u.get("reset_at", ""))[:10]
+            out.append(FxAccountInfo(
+                id=str(o.get("id", "")), email=str(o.get("email", "")), status=str(o.get("status", "")),
+                reason=str(o.get("reason", "")), used_percent=float(o.get("used_percent") or 0.0),
+                active=bool(o.get("active")), unlimited=bool(u.get("unlimited")),
+                limit_bytes=int(u.get("limit_bytes") or 0), remaining_bytes=int(u.get("remaining_bytes") or 0),
+                reset_date="" if reset.startswith("0001") else reset,
+                enabled=bool(o.get("enabled", True)), has_password=bool(o.get("has_password"))))
+        return out, thr
+
+    def accounts(self):
+        al = self.account_list()
+        return al[0] if al else None
+
+    # ----------------------------------------------------------- sign-in
+    def sign_in_start(self, email: str, password: str):
+        return _fx_sign_in_of(self.call("POST", "/signin", {"email": email, "password": password}))
+
+    def sign_in_get(self, sid: str):
+        return _fx_sign_in_of(self.call("GET", f"/signin/{sid}"))
+
+    def sign_in_answer(self, sid: str, value: str):
+        return _fx_sign_in_of(self.call("POST", f"/signin/{sid}", {"value": value}))
+
+    def sign_in_cancel(self, sid: str):
+        self.call("DELETE", f"/signin/{sid}")
+
+    def remove_account(self, aid: str) -> bool:
+        r = self.call("DELETE", f"/accounts/{_qid(aid)}")
+        return r is not None and r.ok
+
+    # ------------------------------------------------- account management
+    def set_account_order(self, ids) -> FxOp:
+        """Puts the accounts in this order; ids must list every stored account once."""
+        return _fx_op(self.call("POST", "/accounts/order", {"ids": [str(i) for i in ids]}))
+
+    def set_account_enabled(self, aid: str, enabled: bool) -> FxOp:
+        """Takes an account in or out of rotation."""
+        return _fx_op(self.call("POST", f"/accounts/{_qid(aid)}/enabled", {"enabled": bool(enabled)}))
+
+    def refresh_account(self, aid: str) -> FxOp:
+        """Asks Mozilla for the data the account has left now (needs a way to Mozilla: can take a while)."""
+        return _fx_op(self.call("POST", f"/accounts/{_qid(aid)}/refresh", {}, timeout=70))
+
+    def activate_account(self, aid: str) -> FxOp:
+        """Switches the running tunnel to this account now. Only meaningful while a session runs."""
+        return _fx_op(self.call("POST", f"/accounts/{_qid(aid)}/activate", {}, timeout=30))
+
+    def set_switch_threshold(self, percent: float) -> FxOp:
+        """Share of an account's data (percent) after which the next account takes over. The core keeps every
+        setting when it takes the whole settings object back, so the current one is read, one number changed,
+        and sent again."""
+        r = self.call("GET", "/settings")
+        cur = r.json() if r is not None and r.ok else None
+        cfg = cur.get("config") if isinstance(cur, dict) else None
+        if not isinstance(cfg, dict):
+            return FxOp(False)
+        acc = cfg.get("accounts")
+        if not isinstance(acc, dict):
+            acc = cfg["accounts"] = {}
+        acc["switch_threshold_percent"] = float(percent)
+        return _fx_op(self.call("PUT", "/settings", {"config": cfg}, timeout=20))
+
+    def sign_in_again(self, account_id: str):
+        """Signs an account in again with the password the core keeps, so at most a code is asked. When the core
+        has no password for it the answer is FxSignIn(step="failed", error_code="need_password")."""
+        r = self.call("POST", "/signin", {"account_id": account_id})
+        if r is None:
+            return None
+        if r.code == 409:
+            return FxSignIn("", "failed", "", "", "need_password", "")
+        return _fx_sign_in_of(r)
+
+    # ------------------------------------------------------------ backup
+    # (browser sign-in, /signin/browser*, is deliberately not ported: see the project decisions)
+    def backup_export(self):
+        """The backup file (a zip of the account data) as bytes, or None."""
+        r = self.call("GET", "/backup", timeout=30, limit=20_000_000)
+        return r.bytes if r is not None and r.ok else None
+
+    @staticmethod
+    def _backup_body(zip_bytes: bytes) -> dict:
+        import base64
+        return {"data": base64.b64encode(zip_bytes).decode("ascii")}
+
+    def backup_inspect(self, zip_bytes: bytes) -> FxBackupPeek:
+        """Says which accounts a backup holds, without taking anything in."""
+        r = self.call("POST", "/backup/inspect", self._backup_body(zip_bytes), timeout=30)
+        if r is None:
+            return FxBackupPeek(False)
+        if not r.ok:
+            return FxBackupPeek(False, error=r.error_text())
+        j = r.json()
+        out = []
+        for o in (j.get("accounts") if isinstance(j, dict) else None) or []:
+            if isinstance(o, dict):
+                out.append(FxBackupAccount(str(o.get("email", "")), bool(o.get("has_password")),
+                                           bool(o.get("exists"))))
+        return FxBackupPeek(True, out)
+
+    def backup_import(self, zip_bytes: bytes) -> FxBackupDone:
+        """Takes a backup's accounts in."""
+        r = self.call("POST", "/backup/import", self._backup_body(zip_bytes), timeout=60)
+        if r is None:
+            return FxBackupDone(False)
+        if not r.ok:
+            return FxBackupDone(False, error=r.error_text())
+        j = r.json()
+        j = j if isinstance(j, dict) else {}
+        return FxBackupDone(True, int(j.get("added") or 0), int(j.get("updated") or 0))
+
+
+# --------------------------------------- process-wide Firefox helper (object Fx in FirefoxCore.kt)
+FX_LOCATIONS_FILE = os.path.join(DATA_DIR, "fx_locations.json")   # outside FX_DATA_DIR: the core owns that folder
+
+
+class _FxManager:
+    """Everything about the Firefox core that is not the VPN session itself: the data folder, whether an account
+    exists, and a short-lived "management" core (proxy off) that the sign-in screen and the location list talk
+    to while the VPN is not running. `session` is set by the controller while its own fxcore runs (stage 3)."""
+
+    def __init__(self):
+        self.session = None            # FirefoxCore of the running VPN session, or None
+        self.cached_accounts = None    # list[FxAccountInfo] as last read (the screen opens with it at once)
+        self._adhoc = None
+        self._adhoc_upstream = None
+        self._lock = threading.RLock()
+
+    # ------------------------------------------------------------ state
+    @staticmethod
+    def data_dir() -> str:
+        return FX_DATA_DIR
+
+    @staticmethod
+    def live_upstream():
+        """"127.0.0.1:port" of the running tunnel's exit while a non-Firefox route is connected, else None."""
+        if not _ACTIVE:
+            return None
+        c = _ACTIVE[0]
+        s = c.cfg()
+        if c.phase != "connected" or uses_firefox(s):
+            return None
+        return f"127.0.0.1:{exit_port(s)}"
+
+    @property
+    def session_running(self) -> bool:
+        s = self.session
+        return s is not None and s.alive
+
+    def peek(self):
+        """A core whose API is up right now (never starts one), or None."""
+        s = self.session
+        if s is not None and s.alive and s.api_ready:
+            return s
+        with self._lock:
+            a = self._adhoc
+        return a if a is not None and a.alive and a.api_ready else None
+
+    def account_count(self) -> int:
+        try:
+            d = os.path.join(FX_DATA_DIR, "accounts")
+            return sum(1 for n in os.listdir(d) if os.path.isdir(os.path.join(d, n)))
+        except OSError:
+            return 0
+
+    @property
+    def has_account(self) -> bool:
+        return self.account_count() > 0
+
+    # -------------------------------------------------------- management
+    def with_api(self, block, s=None, log=print):
+        """Runs block(core) against a core whose API answers: the VPN session's own while it runs, else a
+        management core started for the purpose (kept until release_management). None when no core could be
+        reached. Blocking: call it from a worker thread, never from the UI thread."""
+        running = self.session
+        if running is not None and running.alive:
+            # The session owns the data folder while it runs: never start a second core.
+            return block(running) if running.await_api(20.0) else None
+        # Connected through Aether, Psiphon or Tor the app itself is outside the VPN, so the account calls to
+        # Mozilla (filtered on many networks) go through that tunnel's local SOCKS exit.
+        up = self.live_upstream()
+        with self._lock:
+            cur = self._adhoc
+            if cur is not None and cur.alive and self._adhoc_upstream != up:
+                cur.stop()
+                self._adhoc, cur = None, None
+            if cur is None or not cur.alive:
+                cur = FirefoxCore(log=log)
+                try:
+                    cur.start(s or S, off=True, upstream=up)
+                    self._adhoc, self._adhoc_upstream = cur, up
+                except Exception as e:
+                    log(f"Could not start the Firefox core: {e}")
+                    cur = None
+        if cur is None:
+            return None
+        if not cur.await_api(20.0):
+            # Dead or stuck: drop it, so the next try (the screen retries by itself) starts a fresh core.
+            with self._lock:
+                if self._adhoc is cur:
+                    self._adhoc = None
+            cur.stop()
+            return None
+        r = block(cur)
+        if r is None and not cur.alive:
+            with self._lock:
+                if self._adhoc is cur:
+                    self._adhoc = None
+        return r
+
+    def release_management(self):
+        """Stops the management core (the VPN session's core is left alone)."""
+        with self._lock:
+            c, self._adhoc = self._adhoc, None
+        if c is not None:
+            c.stop()
+
+
+Fx = _FxManager()
+
+
+class FxLocationCache:
+    """What the Firefox location list holds when no core could be asked: the last list that was fetched."""
+
+    @staticmethod
+    def load(path: str = None) -> list:
+        try:
+            with open(path or FX_LOCATIONS_FILE, "r", encoding="utf-8") as f:
+                arr = json.load(f)
+            return [FxLocation(str(o["c"]).upper(), str(o.get("n") or o["c"]), str(o.get("t", "")),
+                               bool(o.get("r")))
+                    for o in arr if isinstance(o, dict) and len(str(o.get("c", ""))) == 2]
+        except Exception:
+            return []
+
+    @staticmethod
+    def save(locs, path: str = None):
+        path = path or FX_LOCATIONS_FILE
+        arr = [{"c": l.code, "n": l.name, "t": l.city, "r": l.recommended} for l in locs]
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(arr, f, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+FX_FATAL_FAILURES = {   # /status "connect_failure" values that retrying cannot fix -> i18n key (TunnelService.kt)
+    "sign_in": "fx_err_sign_in", "quota": "fx_err_quota", "not_entitled": "fx_err_not_entitled",
+    "region": "fx_err_region", "location_refused": "fx_err_location",
+}
+
+
+def fx_wait_connected(fx, port: int, stop, log=print, timeout: float = 150.0, poll: float = 0.5) -> bool:
+    """Waits until fxcore has really opened a session to Mozilla (port of startFirefox's wait loop).
+    True = connected. False = failed/timeout/stopped (caller may retry or fall back).
+    Raises Fatal(<fx_err_* key>) for problems retrying cannot fix. The core gives up a connection attempt
+    after about a minute by itself, so 150 s is a little more. Blocking: call from the worker thread."""
+    deadline = time.time() + timeout
+    while not stop.is_set() and time.time() < deadline:
+        if not fx.alive:
+            return False
+        if not fx.api_ready:
+            stop.wait(0.3)
+            continue
+        st = fx.status()
+        if isinstance(st, dict):
+            state = st.get("state") if isinstance(st.get("state"), dict) else {}
+            phase = str(state.get("phase") or "")
+            code = str(state.get("code") or "")
+            failure = str(st.get("connect_failure") or "")
+            if code == "no_accounts":
+                raise Fatal("fx_err_no_account")
+            if code == "no_usable_account":
+                log("Firefox VPN: no usable account: " + str(state.get("message") or ""))
+                raise Fatal("fx_err_no_usable")
+            if failure in FX_FATAL_FAILURES:
+                raise Fatal(FX_FATAL_FAILURES[failure])
+            if failure:
+                log(f"Firefox VPN: connecting failed ({failure})")
+                return False
+            if phase == "running" and not st.get("connect_pending") \
+                    and st.get("proxy") is not None and port_open(port):
+                log("Firefox VPN: connected to Mozilla")
+                return True
+        stop.wait(poll)
+    return False
 
 
 class Fatal(Exception):
@@ -1065,6 +1837,8 @@ class Controller(QObject):
         self._td_lock = threading.RLock()
         self._gen = 0                    # bumped on every start, so a late stop() cannot kill a new session
         self._aether = None
+        self._fx = None                  # FirefoxCore of this session (routes firefox / aether_firefox)
+        self._fx_chained = False         # route firefox: Mozilla was not reachable directly, Aether feeds fxcore now
         self._singbox = None
         self._sb_started = False
         self._tun_busy = False           # the adapter is being recycled: not a crash
@@ -1152,6 +1926,7 @@ class Controller(QObject):
         s = Eff(Snapshot(S.d))
         self._cur = s
         self._stalls = 0
+        self._fx_chained = False         # every session starts with the direct way (Android: fxChained = false)
         LOCAL["host"] = local_of(socks_bind(s))
         tries = s.tries()
         if not route_of(s).no_warp and identity_missing() and not _identity_files(_identity_dir()):
@@ -1226,7 +2001,7 @@ class Controller(QObject):
                     # QUIC (h3) is often cut by the network after a few seconds, so alternate between
                     # h3 and h2 on each drop to find one that stays up.
                     r = route_of(s)
-                    if r.family == "aether" and not r.no_warp and s.protocol in ("masque", "mim"):
+                    if r.family == "aether" and not r.no_warp and not r.uses_firefox and s.protocol in ("masque", "mim"):
                         nxt = "h2" if s.carrier == "h3" else "h3"
                         self._log(f"Link dropped. Trying {nxt.upper()} on the next attempt")
                         s.over(carrier=nxt)
@@ -1245,7 +2020,9 @@ class Controller(QObject):
                     cycle += 1
                     if cycle >= 2:
                         if not ever_up:
-                            self.message.emit("connect_failed")
+                            # Firefox routes: the core did not start / did not answer (own, more helpful text)
+                            self.message.emit("fx_core_failed" if route_of(s).name in ("firefox", "aether_firefox")
+                                              else "connect_failed")
                             break
                         # It worked before, so this is usually the PC being offline (sleep, no network).
                         # Do not give up: keep trying slowly and come back by itself.
@@ -1291,8 +2068,14 @@ class Controller(QObject):
     def _bring_up(self, s, fresh: bool) -> bool:
         if not IS_WIN:
             raise Fatal("windows_only")
-        if not os.path.exists(AETHER_EXE):
+        fx_route = uses_firefox(s)
+        if not os.path.exists(AETHER_EXE) and (not fx_route or route_of(s).name == "aether_firefox"):
             raise Fatal("core_missing")
+        if fx_route:
+            if not os.path.exists(FXCORE_EXE):
+                raise Fatal("core_missing")
+            if not Fx.has_account:
+                raise Fatal("fx_err_no_account")
         vpn = s.mode == "vpn"
         if vpn:
             if not (os.path.exists(SINGBOX_EXE) and os.path.exists(WINTUN_DLL)):
@@ -1300,9 +2083,11 @@ class Controller(QObject):
             if not is_admin():
                 raise Fatal("need_admin")
         r = route_of(s)
-        ports = {s.socks_port, exit_port(s)}
+        ports = {s.socks_port, exit_port(s)} | inner_ports(s)
         if http_on(s):
             ports.add(s.http_port)
+        if fx_route:
+            Fx.release_management()   # the session's core takes over the data folder
         if s.free_ports and any(port_open(p) for p in ports):
             kill_leftovers(self._log)
             time.sleep(0.5)
@@ -1326,14 +2111,55 @@ class Controller(QObject):
         if vpn:
             return self._start_tun(s) and self._after_tun(s)
         if s.system_proxy:
-            addr = f"{local_of(http_bind(s))}:{s.http_port}"
+            if uses_firefox(s):
+                addr = f"socks={local_of(socks_bind(s))}:{s.socks_port}"   # WinINET SOCKS form; fxcore is SOCKS5 only
+            else:
+                addr = f"{local_of(http_bind(s))}:{s.http_port}"
             set_system_proxy(addr)
             self._proxy_on = True
             self._log(f"system proxy set to {addr}")
         return True
 
     def _launch_core(self, s, fresh: bool) -> bool:
-        """Starts aether.exe and waits until the exit port really carries data."""
+        """Starts the core of the route and waits until the exit port really carries data.
+        firefox: fxcore directly; if Mozilla cannot be reached and fx_fallback is on, the same session is tried
+        through Aether (-> _launch_chained). aether_firefox: always through Aether. Anything else: aether.exe.
+        Fatal(<fx_err_*>) (no account, quota, ...) is never retried and never falls back."""
+        r = route_of(s)
+        if r.name == "firefox":
+            if not self._fx_chained:
+                if self._launch_firefox(s):
+                    return True
+                if self._stop.is_set() or not s.fx_fallback:
+                    return False
+                if not os.path.exists(AETHER_EXE):
+                    self._log("Firefox VPN: Aether is missing, so the fallback through Aether is not possible")
+                    return False
+                self._log("Mozilla could not be reached directly: trying through Aether")
+                self._stop_fx()
+                self._fx_chained = True
+            if self._launch_chained(s, fresh):
+                return True
+            self._fx_chained = False   # the direct way gets another chance on the next attempt
+            return False
+        if r.name == "aether_firefox":
+            return self._launch_chained(s, fresh)
+        return self._launch_aether(s, fresh)
+
+    def _launch_chained(self, s, fresh: bool) -> bool:
+        """Aether first, on its own loopback port (AETHER_FX_PORT); fxcore then reaches Mozilla through it
+        (-upstream; h3 becomes h2 in FirefoxCore.build_args). Port of startChained (TunnelService.kt)."""
+        inner = Eff(s)
+        inner.over(route="aether", socks_port=AETHER_FX_PORT, socks_share=False, http_enabled=False,
+                   http_share=False, system_proxy=False)
+        if not self._launch_aether(inner, fresh):
+            return False
+        self._log("Aether is up, starting Firefox VPN behind it")
+        return self._launch_firefox(s, upstream=f"127.0.0.1:{AETHER_FX_PORT}")
+
+    def _launch_aether(self, s, fresh: bool) -> bool:
+        """Starts aether.exe (s may be the inner settings of a chained start) and waits until its exit port really
+        carries data."""
         r = route_of(s)
         args = aether_args(s, fresh, self._psi_slot)
         os.makedirs(os.path.join(DATA_DIR, "aether"), exist_ok=True)
@@ -1386,12 +2212,36 @@ class Controller(QObject):
             self._sleep(0.5 if (r.psiphon or r.tor) and not self._psiphon_ready and waited < 60 else 0.12)
         return False
 
+    def _launch_firefox(self, s, upstream: str = None) -> bool:
+        """Runs fxcore.exe (behind Aether when upstream is given) and waits until it has a session to Mozilla.
+        Fatal(<fx_err_*>) from fx_wait_connected propagates (no retry). Does not touch self._aether."""
+        self._stop_fx()
+        core = FirefoxCore(log=self._log)
+        try:
+            core.start(s, upstream=upstream)
+        except Exception as e:
+            self._log(f"Could not start the Firefox core: {e}")
+            return False
+        self._fx = core
+        Fx.session = core
+        return fx_wait_connected(core, s.socks_port, self._stop, self._log)
+
+    def _stop_fx(self):
+        c, self._fx = self._fx, None
+        if Fx.session is c or c is not None:
+            Fx.session = None
+        if c is not None:
+            c.stop(fast=True)
+
     def _after_tun(self, s) -> bool:
         """Psiphon without a tunnel underneath opens its connections BEFORE the TUN exists. Windows then
         pulls those running connections into the new adapter, where sing-box has never seen their start,
         and they die silently (Connected, but no ping and no data). So once the adapter is up, the core
         is started again: Psiphon's new connections are made with the TUN in place and leave directly."""
-        if route_of(s).family != "psiphon":
+        fam = route_of(s).family
+        if fam == "firefox" and self._fx_chained:
+            return True   # fxcore only talks to Aether on loopback (no connection to the adapter): nothing to redo
+        if fam not in ("psiphon", "firefox"):
             return True
         return self._restart_core(s)
 
@@ -1403,8 +2253,9 @@ class Controller(QObject):
             p, self._aether = self._aether, None
             if p is not None:
                 self._kill(p)
+            self._stop_fx()
             kill_leftovers(lambda m: None, HELPER_PROCS)
-            ports = {s.socks_port, exit_port(s)}
+            ports = {s.socks_port, exit_port(s)} | inner_ports(s)
             for _ in range(20):
                 if not any(port_open(x) for x in ports):
                     break
@@ -1642,7 +2493,13 @@ class Controller(QObject):
     def _core_dead(self, s) -> str:
         if self._core_busy:
             return ""
-        if self._aether is None or self._aether.poll() is not None:
+        r = route_of(s)
+        fx_used = r.uses_firefox == 1
+        # Aether runs: on its own routes, and under fxcore (aether_firefox, or firefox after the fallback).
+        aether_used = (not fx_used) or r.name == "aether_firefox" or self._fx_chained
+        if fx_used and (self._fx is None or not self._fx.alive):
+            return "r_core"
+        if aether_used and (self._aether is None or self._aether.poll() is not None):
             return "r_core"
         if s.mode == "vpn" and not self._tun_busy \
                 and (self._singbox is None or self._singbox.poll() is not None):
@@ -1718,6 +2575,9 @@ class Controller(QObject):
                 if p is not None:
                     had = True
                     self._kill(p)
+            if self._fx is not None:
+                had = True
+                self._stop_fx()
             if self._proxy_on:
                 restore_system_proxy()
                 self._proxy_on = False

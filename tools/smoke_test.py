@@ -41,7 +41,19 @@ for lang in ("en", "fa"):
     snap(w, f"{lang}-home-tor-custom")
     w.open_settings(); w.settings.open_section("lan"); snap(w, f"{lang}-settings-lan-share")
     w.settings.open_section("tor"); snap(w, f"{lang}-settings-tor-custom")
+    w.settings.open_section("firefox"); snap(w, f"{lang}-settings-firefox")
     w.settings.close_section()
+    # Home on the Firefox routes: mode chips, country row (Pick), account chip
+    for rt, mode in (("firefox", "auto"), ("firefox", "pick"), ("aether_firefox", "pick")):
+        core.S.d.update(route=rt, fx_mode=mode, fx_country="DE")
+        w.refresh(); w.go_home()
+        snap(w, f"{lang}-home-{rt}-{mode}")
+    core.S.d.update(route="aether", fx_mode="auto")
+    w.refresh(); w.go_home()
+    # Firefox sheets (no core in CI: the location sheet must fall back to its cache / error text)
+    from fx_locations_ui import FxLocationSheet
+    fsheet = FxLocationSheet(w, "DE", lambda cc: None, with_api=lambda b: None)
+    fsheet.show(); snap(fsheet, f"{lang}-fx-locations"); fsheet.close()
     core.S.d.update(route="aether_psiphon", tor_bridges="auto", share_all=False, socks_share=False)
     w.refresh(); w.go_home()
     w.open_settings(); snap(w, f"{lang}-settings")
