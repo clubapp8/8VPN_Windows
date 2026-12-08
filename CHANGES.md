@@ -21,3 +21,7 @@ after the handshake. The Aether fallback only started when Mozilla could not be 
 Copy the two files over the same paths in the repo, commit, let the workflow build.
 Tests (need PyQt6): `python tools/test_fx_chain.py`, `python tools/test_fxcore.py`, `python tools/test_fx_wait.py` -> all OK.
 Not tested on real Windows with a real fxcore.exe.
+
+## SNI default
+`core.py` DEFAULTS: `sni_mode` is now `auto` (was `custom` = chatgpt.com). Existing installs keep the value
+saved in their settings file: pick "Auto" under SNI in the app once.

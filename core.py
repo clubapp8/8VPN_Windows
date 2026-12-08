@@ -82,7 +82,7 @@ DEFAULTS = {
     "tor_bridges": "auto",       # auto | always | never | custom
     "tor_custom_bridges": "",    # your own bridge lines, one per line (obfs4 / webtunnel / plain)
     "carrier": "h2",             # MASQUE transport: h2 | h3
-    "sni_mode": "custom",        # MASQUE server name: auto (core picks the best) | base (www.cloudflare.com) | custom
+    "sni_mode": "auto",          # MASQUE server name: auto (core picks the best) | base (www.cloudflare.com) | custom
     "sni_list": "chatgpt.com",   # custom mode: any number of names, one per line (or comma separated)
     "scan": "turbo",
     "noize": "default",
