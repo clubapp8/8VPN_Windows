@@ -42,7 +42,12 @@ for lang in ("en", "fa"):
     w.open_settings(); w.settings.open_section("lan"); snap(w, f"{lang}-settings-lan-share")
     w.settings.open_section("tor"); snap(w, f"{lang}-settings-tor-custom")
     w.settings.close_section()
-    core.S.d.update(route="aether_psiphon", tor_bridges="auto", share_all=False, socks_share=False)
+    # built-in bridges (lines come from the Tor bundle's pt_config.json, nothing is shown but a note)
+    core.S.d.update(route="tor_only", tor_bridges="builtin", tor_rotate_min=30)
+    w.refresh(); w.go_home(); snap(w, f"{lang}-home-tor-builtin")
+    w.open_settings(); w.settings.open_section("tor"); snap(w, f"{lang}-settings-tor-builtin")
+    w.settings.close_section()
+    core.S.d.update(route="aether_psiphon", tor_bridges="auto", tor_rotate_min=0, share_all=False, socks_share=False, tor_custom_bridges="")
     w.refresh(); w.go_home()
     w.open_settings(); snap(w, f"{lang}-settings")
     assert w.settings.section is None, "Settings must open on the list of sections"

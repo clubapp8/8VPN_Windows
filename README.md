@@ -33,7 +33,8 @@ Ready-made builds (installer and portable) are in the **[Releases](../../release
 - **Routes**: Aether, Aether → Psiphon, Aether → Tor, Psiphon only, Psiphon → Aether, Tor only, Tor → Aether
 - **Protocols**: WireGuard, MASQUE (HTTP/3 or HTTP/2), WARP-in-MASQUE (Gool), WARP-in-WARP (Gool classic), MASQUE-in-MASQUE
 - **Psiphon**: choose the exit country from a list with flags; Auto or CDN mode. The flag of the exit country is shown next to the connection status.
-- **Tor**: bridges Auto / Always / Never / **Custom** (paste your own obfs4 / webtunnel / plain bridge lines, or get them from the Telegram bot)
+- **Tor**: bridges Auto / **Built-in** / Never / **Custom** (paste your own obfs4 / webtunnel / plain bridge lines, or get them from the Telegram bot). *Built-in* uses the bridge lines that ship inside the Tor bundle itself (`pt_config.json`, the Tor Project's own set) — the app never stores or shows them.
+- **Tor circuit rotation**: pick an interval (1–1440 minutes, or off) and the app sends `SIGNAL NEWNYM` to its own Tor: current circuits are dropped and every new connection is built over a fresh one, so the exit IP changes. A **New circuit now** button does it on demand.
 - **Share on one address**: one address + one port (SOCKS5 and HTTP together) that carries the final output of the connected mode (Aether, Psiphon or Tor) to other devices; a coloured box shows every address you can connect to
 - **TUN stack**: `mixed` (system TCP + gVisor UDP) by default, the fastest on Windows
 - Live **ping**, ping test, **exit IP and country**, download and upload rate, link speed test, connection timer
@@ -51,11 +52,12 @@ Proxy mode : Windows system proxy → Aether HTTP 127.0.0.1:1822 → Internet
 ### Cores and components
 | Component | What it does here | Link |
 |---|---|---|
-| **Aether** (v2.4.0) | The main core: WARP / WireGuard / MASQUE tunnels, SOCKS5 and HTTP proxy, Psiphon and Tor routes | https://github.com/CluvexStudio/Aether |
+| **Aether** (v2.4.0) | The main core: WARP / WireGuard / MASQUE tunnels, SOCKS5 and HTTP proxy, Psiphon routes | https://github.com/CluvexStudio/Aether |
 | **sing-box** (1.13.21) | Creates the TUN device and routes all system traffic into Aether in VPN mode | https://github.com/SagerNet/sing-box |
 | **Wintun** (0.14.1) | Virtual network adapter driver for Windows | https://www.wintun.net |
 | **Psiphon tunnel core** | Circumvention transport used by the Psiphon routes | https://github.com/Psiphon-Labs/psiphon-tunnel-core |
-| **Lyrebird** | Tor pluggable transport used by the Tor routes | https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird |
+| **Tor** (0.4.9.17, Tor Expert Bundle) | Real `tor.exe`, started by the app on the Tor routes: the exit itself, and the control port used for `SIGNAL NEWNYM` | https://www.torproject.org/download/tor/ |
+| **Lyrebird** | obfs4 / webtunnel pluggable transport that ships inside the Tor bundle (`pluggable_transports/`) | https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird |
 | **Tor Project** | Tor network | https://www.torproject.org |
 | **Python and PyQt6** | The application and its interface | https://www.riverbankcomputing.com/software/pyqt/ |
 
@@ -95,7 +97,8 @@ Proxy mode : Windows system proxy → Aether HTTP 127.0.0.1:1822 → Internet
 - **مسیرها**: Aether، Aether → Psiphon، Aether → Tor، فقط Psiphon، Psiphon → Aether، فقط Tor، Tor → Aether
 - **پروتکل‌ها**: WireGuard، MASQUE (با HTTP/3 یا HTTP/2)، WARP-in-MASQUE (Gool)، WARP-in-WARP (Gool classic)، MASQUE-in-MASQUE
 - **سایفون**: انتخاب کشور خروجی از یک فهرست پرچم‌دار، حالت Auto یا CDN. پرچم کشور خروجی کنار وضعیت اتصال نمایش داده می‌شود.
-- **تور**: پل‌ها (Bridges) در حالت Auto / Always / Never / **سفارشی** (بریج‌های obfs4 / webtunnel / ساده را بچسبانید یا از ربات تلگرام بگیرید)
+- **تور**: پل‌ها (Bridges) در حالت Auto / **داخلی** / Never / **سفارشی** (بریج‌های obfs4 / webtunnel / ساده را بچسبانید یا از ربات تلگرام بگیرید). حالت *داخلی* از خطوط بریجی استفاده می‌کند که داخل خودِ بسته‌ی Tor هستند (`pt_config.json`، فهرست خودِ پروژه‌ی Tor) — برنامه آن‌ها را ذخیره یا نمایش نمی‌دهد.
+- **چرخش کانال‌های تور**: یک بازه انتخاب کنید (۱ تا ۱۴۴۰ دقیقه، یا خاموش) و برنامه به Tor خودش دستور `SIGNAL NEWNYM` می‌فرستد: کانال‌های فعلی دور ریخته می‌شوند و هر اتصال جدید روی کانال تازه ساخته می‌شود، پس آی‌پی خروج عوض می‌شود. دکمه‌ی **کانال جدید همین الان** هم در دسترس است.
 - **اشتراک روی یک آدرس**: یک آدرس و یک پورت (SOCKS5 و HTTP با هم) که خروجی نهایی حالت متصل‌شده (Aether، Psiphon یا Tor) را به دستگاه‌های دیگر می‌دهد؛ یک کادر رنگی همه‌ی آدرس‌های قابل اتصال را نشان می‌دهد
 - **استک TUN**: به‌طور پیش‌فرض `mixed` (TCP سیستم + UDP گی‌ویزور)، سریع‌ترین حالت در ویندوز
 - **پینگ** زنده، تست پینگ، **آی‌پی و کشور خروجی**، سرعت دانلود و آپلود، تست سرعت لینک، زمان‌سنج اتصال
@@ -113,11 +116,12 @@ Proxy mode : Windows system proxy → Aether HTTP 127.0.0.1:1822 → Internet
 ### هسته‌ها و اجزای استفاده‌شده
 | جزء | نقش در برنامه | لینک |
 |---|---|---|
-| **Aether** (نسخه‌ی 2.4.0) | هسته‌ی اصلی: تونل‌های WARP / WireGuard / MASQUE، پروکسی SOCKS5 و HTTP، مسیرهای Psiphon و Tor | https://github.com/CluvexStudio/Aether |
+| **Aether** (نسخه‌ی 2.4.0) | هسته‌ی اصلی: تونل‌های WARP / WireGuard / MASQUE، پروکسی SOCKS5 و HTTP، مسیرهای Psiphon | https://github.com/CluvexStudio/Aether |
 | **sing-box** (نسخه‌ی 1.13.21) | در حالت VPN دستگاه TUN را می‌سازد و کل ترافیک سیستم را به Aether می‌فرستد | https://github.com/SagerNet/sing-box |
 | **Wintun** (نسخه‌ی 0.14.1) | درایور کارت شبکه‌ی مجازی ویندوز | https://www.wintun.net |
 | **Psiphon tunnel core** | ترنسپورت دورزدن فیلترینگ برای مسیرهای Psiphon | https://github.com/Psiphon-Labs/psiphon-tunnel-core |
-| **Lyrebird** | ترنسپورت Pluggable تور برای مسیرهای Tor | https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird |
+| **Tor** (نسخه‌ی 0.4.9.17، Tor Expert Bundle) | فایل واقعی `tor.exe` که برنامه در مسیرهای Tor اجرا می‌کند: هم خروجی، هم پورت کنترل برای `SIGNAL NEWNYM` | https://www.torproject.org/download/tor/ |
+| **Lyrebird** | ترنسپورت Pluggable (obfs4 / webtunnel) که داخل بسته‌ی Tor قرار دارد (`pluggable_transports/`) | https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird |
 | **Tor Project** | شبکه‌ی تور | https://www.torproject.org |
 | **Python و PyQt6** | خود برنامه و رابط کاربری | https://www.riverbankcomputing.com/software/pyqt/ |
 

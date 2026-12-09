@@ -1,0 +1,12 @@
+# Downloaded cores (aether.exe, sing-box.exe, wintun.dll, tor/...), built by tools/prepare_core.py
+core/
+
+# Download cache: archives fetched while preparing the cores, safe to delete
+dl/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Screenshots written by tools/smoke_test.py
+preview/

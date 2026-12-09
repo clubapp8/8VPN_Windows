@@ -1,20 +1,25 @@
-"""Downloads Aether, sing-box and Wintun and lays them out in ./core (used by the GitHub workflow).
+"""Downloads Aether, sing-box, Wintun and the Tor Expert Bundle and lays them out in ./core
+(used by the GitHub workflow).
 
-    core/aether.exe, core/pt/...   (whole Aether folder: Psiphon and Tor transports live in pt/)
+    core/aether.exe, core/pt/...   (whole Aether folder: Psiphon transports live in pt/)
     core/sing-box.exe
     core/wintun.dll
+    core/tor/tor.exe, core/tor/pluggable_transports/   (real Tor with a control port: SIGNAL NEWNYM;
+                                                        pt_config.json carries Tor's own built-in bridges)
     core/versions.txt
 """
 import json
 import os
 import shutil
 import sys
+import tarfile
 import urllib.request
 import zipfile
 
 AETHER_REF = os.environ.get("AETHER_REF", "v2.4.0")
 SINGBOX_VERSION = os.environ.get("SINGBOX_VERSION", "1.13.21")
 WINTUN_VERSION = os.environ.get("WINTUN_VERSION", "0.14.1")
+TOR_VERSION = os.environ.get("TOR_VERSION", "16.0.3")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CORE, DL = os.path.join(ROOT, "core"), os.path.join(ROOT, "dl")
@@ -91,6 +96,49 @@ def aether_asset_url():
     return base
 
 
+def tor_bundle():
+    """The Tor Expert Bundle: tor.exe plus geoip data (real Tor, so the control port exists)."""
+    name = f"tor-expert-bundle-windows-x86_64-{TOR_VERSION}.tar.gz"
+    dest = os.path.join(DL, "tor.tar.gz")
+    for url in (f"https://dist.torproject.org/torbrowser/{TOR_VERSION}/{name}",
+                f"https://archive.torproject.org/tor-package-archive/torbrowser/{TOR_VERSION}/{name}"):
+        try:
+            get(url, dest, tries=2)
+            return dest
+        except SystemExit as e:
+            print("  mirror failed:", e, flush=True)
+    raise SystemExit(f"could not download the Tor Expert Bundle {TOR_VERSION}")
+
+
+def unpack_tor(tar_path):
+    """Extracts the whole bundle's tor/ folder (tor.exe, pluggable_transports/ with lyrebird.exe,
+    conjure-client.exe and pt_config.json - the file holding the built-in bridges) into core/tor,
+    plus geoip/geoip6 and the licence texts into core/LICENSES."""
+    tor_src = os.path.join(DL, "tor")
+    with tarfile.open(tar_path, "r:gz") as t:
+        try:
+            t.extractall(tor_src, filter="data")
+        except TypeError:      # Python < 3.11.4 has no extraction filter
+            t.extractall(tor_src)
+    tor_exe = find(tor_src, "tor.exe")
+    # copytree keeps the sibling pluggable_transports/ folder: pt_config.json (the Tor Project's own
+    # built-in bridges) and the PT binaries the torrc points at.
+    shutil.copytree(os.path.dirname(tor_exe), os.path.join(CORE, "tor"), dirs_exist_ok=True)
+    if not os.path.exists(os.path.join(CORE, "tor", "pluggable_transports", "pt_config.json")):
+        print("WARNING: pt_config.json is missing - built-in bridges will not be available.")
+    geoip = find(tor_src, "geoip")
+    shutil.copy2(geoip, os.path.join(CORE, "tor", "geoip"))
+    geoip6 = os.path.join(os.path.dirname(geoip), "geoip6")
+    if os.path.exists(geoip6):
+        shutil.copy2(geoip6, os.path.join(CORE, "tor", "geoip6"))
+    lic_dir = os.path.join(CORE, "LICENSES")
+    os.makedirs(lic_dir, exist_ok=True)
+    for name in ("tor", "lyrebird"):   # BSD-3 and GPL-3 texts ship in the bundle's docs/
+        doc = os.path.join(tor_src, "docs", name + ".txt")
+        if os.path.exists(doc):
+            shutil.copy2(doc, os.path.join(lic_dir, name + "-LICENSE.txt"))
+
+
 def main():
     shutil.rmtree(CORE, ignore_errors=True)
     shutil.rmtree(DL, ignore_errors=True)
@@ -103,7 +151,6 @@ def main():
     get(f"https://www.wintun.net/builds/wintun-{WINTUN_VERSION}.zip", os.path.join(DL, "wintun.zip"))
     for n in ("aether", "singbox", "wintun"):
         unzip(os.path.join(DL, n + ".zip"), os.path.join(DL, n))
-
     aether_exe = find(os.path.join(DL, "aether"), "aether.exe")
     shutil.copytree(os.path.dirname(aether_exe), CORE, dirs_exist_ok=True)   # aether.exe + pt/ + ...
     shutil.copy2(find(os.path.join(DL, "singbox"), "sing-box.exe"), os.path.join(CORE, "sing-box.exe"))
@@ -112,8 +159,12 @@ def main():
     if not wt:
         raise SystemExit("wintun.dll (amd64) not found")
     shutil.copy2(wt[0], os.path.join(CORE, "wintun.dll"))
+
+    # Tor: tor/tor.exe + geoip into core/tor (tor.exe is started by the app itself)
+    unpack_tor(tor_bundle())
+
     with open(os.path.join(CORE, "versions.txt"), "w", encoding="utf-8") as f:
-        f.write(f"aether={AETHER_REF}\nsingbox={SINGBOX_VERSION}\nwintun={WINTUN_VERSION}\n")
+        f.write(f"aether={AETHER_REF}\nsingbox={SINGBOX_VERSION}\nwintun={WINTUN_VERSION}\ntor={TOR_VERSION}\n")
 
     print("\ncore/ now contains:")
     for d, _, fs in os.walk(CORE):

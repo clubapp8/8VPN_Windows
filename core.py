@@ -57,6 +57,10 @@ PROXY_BACKUP = os.path.join(DATA_DIR, "proxy_backup.json")
 AETHER_EXE = os.path.join(CORE_DIR, "aether.exe")
 SINGBOX_EXE = os.path.join(CORE_DIR, "sing-box.exe")
 WINTUN_DLL = os.path.join(CORE_DIR, "wintun.dll")
+TOR_DIR = os.path.join(CORE_DIR, "tor")
+TOR_EXE = os.path.join(TOR_DIR, "tor.exe")
+TORRC_FILE = os.path.join(DATA_DIR, "tor", "torrc")
+TOR_COOKIE = os.path.join(DATA_DIR, "tor", "control_auth_cookie")
 
 
 def valid_host(v: str) -> bool:
@@ -78,8 +82,9 @@ DEFAULTS = {
     "protocol": "masque",        # wg | masque | gool | gool_classic | mim
     "psiphon_region": "",
     "psiphon_mode": "auto",      # auto | cdn
-    "tor_bridges": "auto",       # auto | always | never | custom
+    "tor_bridges": "auto",       # auto | builtin | never | custom (auto = direct first, then the bundle's own set)
     "tor_custom_bridges": "",    # your own bridge lines, one per line (obfs4 / webtunnel / plain)
+    "tor_rotate_min": 0,         # minutes between SIGNAL NEWNYM calls (0 = off)
     "carrier": "h2",             # MASQUE transport: h2 | h3
     "scan": "turbo",
     "noize": "default",
@@ -132,7 +137,7 @@ PROTOCOLS = [
 ]
 
 
-TOR_PORT, PSIPHON_PORT = 1820, 1821
+TOR_PORT, PSIPHON_PORT, CTL_PORT = 1820, 1821, 1823   # Tor SOCKS, Psiphon SOCKS, Tor control (loopback)
 
 
 class Route:
@@ -247,12 +252,18 @@ class Settings:
 
     def _sanitize(self):
         d = self.d
-        if not (1024 <= d["socks_port"] <= 65535) or d["socks_port"] in (TOR_PORT, PSIPHON_PORT):
+        if not (1024 <= d["socks_port"] <= 65535) or d["socks_port"] in (TOR_PORT, PSIPHON_PORT, CTL_PORT):
             d["socks_port"] = 1819
         if d["route"] not in ROUTES:
             d["route"] = "aether"
-        if not (1024 <= d["http_port"] <= 65535) or d["http_port"] in (d["socks_port"], TOR_PORT, PSIPHON_PORT):
-            d["http_port"] = 1822 if d["socks_port"] != 1822 else 1823
+        if not (1024 <= d["http_port"] <= 65535) or d["http_port"] in (d["socks_port"], TOR_PORT, PSIPHON_PORT, CTL_PORT):
+            d["http_port"] = 1822 if d["socks_port"] != 1822 else 1824
+        if d["tor_bridges"] == "always":          # old value: "use bridges at once" is now the bundle's built-in set
+            d["tor_bridges"] = "builtin"
+        if d["tor_bridges"] not in ("auto", "builtin", "never", "custom"):
+            d["tor_bridges"] = "auto"
+        if not isinstance(d["tor_rotate_min"], int) or not (0 <= d["tor_rotate_min"] <= 1440):
+            d["tor_rotate_min"] = 0
         for k in ("max_tries", "ping_fails", "ping_interval", "mtu", "retry_delay_ms"):
             if not isinstance(d[k], int):
                 d[k] = DEFAULTS[k]
@@ -260,9 +271,7 @@ class Settings:
             d["split_mode"] = "off"
         if d["tun_stack"] not in ("mixed", "system", "gvisor"):
             d["tun_stack"] = DEFAULTS["tun_stack"]
-        if d["tor_bridges"] not in ("auto", "always", "never", "custom"):
-            d["tor_bridges"] = "auto"
-        taken = (d["socks_port"], d["http_port"], TOR_PORT, PSIPHON_PORT)
+        taken = (d["socks_port"], d["http_port"], TOR_PORT, PSIPHON_PORT, CTL_PORT)
         if not (1024 <= d["share_all_port"] <= 65535) or d["share_all_port"] in taken:
             d["share_all_port"] = next(p for p in (1830, 1831, 1832, 1833) if p not in taken)
 
@@ -335,6 +344,12 @@ def http_on(s) -> bool:
     return bool(s.http_enabled or s.http_share or (s.mode == "proxy" and s.system_proxy))
 
 
+def aether_http_on(s) -> bool:
+    """Aether serves HTTP itself, except on the routes where Tor is the exit: there the app's own
+    gateway publishes HTTP on http_port so the requests come out of Tor, not out of Aether."""
+    return http_on(s) and route_of(s).name not in ("tor_only", "aether_tor")
+
+
 def local_of(bind: str) -> str:
     """Address this app uses to reach a listener that is bound to `bind`."""
     return "127.0.0.1" if bind in ("0.0.0.0", "") else bind
@@ -391,8 +406,65 @@ def identity_restore(log=lambda m: None) -> bool:
         return False
 
 
-# ------------------------------------------------------------ custom Tor bridges
-_TOR_SUPPORTED = ("obfs4", "webtunnel")   # the app ships lyrebird only
+# ------------------------------------------------------------ Tor bridges / daemon
+# The built-in bridges are NOT ours to keep: they ship inside the Tor bundle itself, in
+# tor/pluggable_transports/pt_config.json, exactly the file Tor Browser reads. So the app never
+# shows or stores them - it just reads that file (recommendedDefault + bridges) like Tor does.
+_PT_DIR = os.path.join(TOR_DIR, "pluggable_transports")
+_PT_CONFIG = os.path.join(_PT_DIR, "pt_config.json")
+_pt_cache = None
+
+
+def pt_config() -> dict:
+    """The Tor bundle's own pt_config.json (built-in bridges + transport plugin lines). Cached."""
+    global _pt_cache
+    if _pt_cache is None:
+        try:
+            with open(_PT_CONFIG, "r", encoding="utf-8") as f:
+                _pt_cache = json.load(f)
+        except (OSError, ValueError):
+            _pt_cache = {}
+    return _pt_cache
+
+
+def pt_transports() -> set:
+    """Transport names the shipped plugins can run (obfs4, webtunnel, meek_lite, ...), read from
+    pt_config.json. Empty when the file is missing (then only a plain bridge is known to work)."""
+    names = set()
+    for line in (pt_config().get("pluggableTransports") or {}).values():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].lower() == "clienttransportplugin":
+            for t in parts[1].split(","):
+                if t.strip():
+                    names.add(t.strip().lower())
+    return names
+
+
+def _exec_path(p: str) -> str:
+    """A path for a `ClientTransportPlugin ... exec <exe>` line.
+
+    Never quote this one. On Windows tor splices the value straight into the plugin's command
+    line, so the quotes survive as literal characters and CreateProcessA() fails ("cannot find the
+    file"), which makes the transport read as unconfigured ("no configured transport called
+    \"obfs4\""). An unquoted native path works, spaces included, with either separator - the same
+    shape the bundle's own pt_config.json ships."""
+    return p.replace("/", "\\") if IS_WIN else p
+
+
+def pt_plugin_lines():
+    """ClientTransportPlugin lines from pt_config.json, with ${pt_path} turned into the bundle's own
+    pluggable_transports folder (lyrebird covers obfs4 / webtunnel / meek_lite and more)."""
+    out = []
+    for line in (pt_config().get("pluggableTransports") or {}).values():
+        head, sep, tail = line.partition(" exec ")
+        if not sep:
+            continue
+        exe, _, rest = tail.replace("${pt_path}", "").strip().partition(" ")
+        path = os.path.join(_PT_DIR, exe)
+        if not os.path.exists(path):
+            continue
+        out.append(head + " exec " + _exec_path(path) + ((" " + rest) if rest else ""))
+    return out
 
 
 def tor_lines(text: str):
@@ -416,12 +488,220 @@ def tor_transport(line: str) -> str:
 
 def tor_usable(line: str) -> bool:
     t = tor_transport(line)
-    return t == "" or t in _TOR_SUPPORTED
+    if t == "":
+        return True
+    have = pt_transports()
+    return (t in have) if have else t in ("obfs4", "webtunnel")
 
 
-def tor_file_text(text: str) -> str:
-    """The file content in torrc shape (each line starts with "Bridge "), only usable lines."""
-    return "\n".join("Bridge " + ln for ln in tor_lines(text) if tor_usable(ln))
+def builtin_bridges():
+    """The bridge lines Tor itself ships in the bundle: the recommended transport from pt_config.json
+    (obfs4), or the first type that file offers. Nothing is stored by the app."""
+    b = pt_config().get("bridges") or {}
+    if not b:
+        return []
+    rec = (pt_config().get("recommendedDefault") or "").lower()
+    order = [rec] + [k for k in ("obfs4", "webtunnel", "snowflake", "meek") if k != rec]
+    for k in order:
+        lines = [ln.strip() for ln in (b.get(k) or []) if str(ln).strip()]
+        if lines:
+            return lines
+    return []
+
+
+def bridge_plan(s):
+    """(lines, source) for the chosen bridge mode. lines is None for "auto": try Tor plainly first,
+    then fall back to the bundle's built-in set."""
+    mode = s.tor_bridges
+    if mode == "never":
+        return [], "off"
+    if mode == "custom":
+        lines = [ln for ln in tor_lines(s.tor_custom_bridges) if tor_usable(ln)]
+        return (lines, "custom") if lines else (builtin_bridges(), "built-in")
+    if mode == "builtin":
+        return builtin_bridges(), "built-in"
+    return None, "auto"
+
+
+def _tor_path(p: str) -> str:
+    """A torrc path: quoted, with doubled backslashes so tor's quoted-string parser keeps them."""
+    if IS_WIN:
+        p = p.replace("/", "\\")
+    return '"' + p.replace("\\", "\\\\") + '"'
+
+
+def torrc_text(s, mode: str, through=None, bridges=None) -> str:
+    """torrc for one session.
+
+    mode "only"    - tor is the exit; SOCKS5 on socks_bind(s):socks_port
+    mode "chain"   - tor is the exit, but every Tor connection dials through Aether's SOCKS (through)
+    mode "reverse" - tor is Aether's upstream; SOCKS5 on 127.0.0.1:TOR_PORT
+    bridges None = no bridges, [] = no bridges, list = use these bridge lines.
+    """
+    data = os.path.join(DATA_DIR, "tor")
+    lines = [
+        f"DataDirectory {_tor_path(data)}",
+        f"ControlPort 127.0.0.1:{CTL_PORT}",
+        "CookieAuthentication 1",
+        "Log notice stdout",
+        "AvoidDiskWrites 1",
+    ]
+    for name in ("geoip", "geoip6"):
+        p = os.path.join(TOR_DIR, name)
+        if os.path.exists(p):
+            lines.append(f"{'GeoIPFile' if name == 'geoip' else 'GeoIPv6File'} {_tor_path(p)}")
+    if mode == "only":
+        lines.append(f"SocksPort {socks_bind(s)}:{s.socks_port}")
+    elif mode == "chain":
+        lines.append(f"SocksPort {socks_bind(s)}:{TOR_PORT}")
+        if through:
+            lines.append(f"Socks5Proxy {through}")
+    else:
+        lines.append(f"SocksPort 127.0.0.1:{TOR_PORT}")
+    if bridges:
+        # The bundle's own plugin lines (pt_config.json): lyrebird handles obfs4 / webtunnel / meek_lite.
+        for line in pt_plugin_lines():
+            lines.append(line)
+        lines.append("UseBridges 1")
+        lines += ["Bridge " + ln for ln in bridges]
+    return "\n".join(lines) + "\n"
+
+
+def _tor_reply(f):
+    """One control-port reply: 250- lines until the final 250 line, or a 5xx/6xx error."""
+    out = []
+    while True:
+        raw = f.readline()
+        if not raw:
+            break
+        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        out.append(line)
+        if line.startswith("250 ") or line[:1] in ("5", "6"):
+            break
+    return out
+
+
+def tor_control(line: str, timeout: float = 8.0):
+    """Sends one control-port command, authenticated with the session cookie. Raises OSError on failure."""
+    with socket.create_connection(("127.0.0.1", CTL_PORT), timeout=timeout) as s:
+        s.settimeout(timeout)
+        f = s.makefile("rb")
+        with open(TOR_COOKIE, "rb") as c:
+            s.sendall(b"AUTHENTICATE " + c.read().hex().encode() + b"\r\n")
+        auth = _tor_reply(f)
+        if not auth or not auth[-1].startswith("250"):
+            raise OSError(auth[-1] if auth else "no answer")
+        s.sendall(line.encode() + b"\r\n")
+        return _tor_reply(f)
+
+
+def tor_progress() -> int:
+    """Bootstrap percentage from the control port, or -1."""
+    try:
+        reply = tor_control("GETINFO status/bootstrap-phase")
+    except OSError:
+        return -1
+    text = " ".join(reply)
+    m = re.search(r"PROGRESS=(\d+)", text)
+    return int(m.group(1)) if m else -1
+
+
+class TorCore:
+    """The tor.exe sidecar: owns the torrc, the process, the control port and SIGNAL NEWNYM."""
+
+    def __init__(self, log):
+        self._log = log
+        self.proc = None
+
+    @property
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self, s, mode: str, through=None, bridges=None, source: str = "") -> bool:
+        self.stop()
+        os.makedirs(os.path.join(DATA_DIR, "tor"), exist_ok=True)
+        try:
+            os.remove(TOR_COOKIE)          # a stale cookie from an earlier session
+        except OSError:
+            pass
+        with open(TORRC_FILE, "w", encoding="utf-8") as f:
+            f.write(torrc_text(s, mode, through, bridges))
+        how = "no bridges" if not bridges else f"{len(bridges)} {source or 'bridge(s)'}"
+        self._log(f"exec: tor -f {TORRC_FILE} ({how})")
+        self.proc = subprocess.Popen(
+            [TOR_EXE, "-f", TORRC_FILE], cwd=TOR_DIR,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+        threading.Thread(target=self._pump, args=(self.proc,), daemon=True, name="8vpn-tor-log").start()
+        return True
+
+    def _pump(self, proc):
+        try:
+            for raw in iter(proc.stdout.readline, b""):
+                line = raw.decode("utf-8", "replace").rstrip()
+                low = line.lower()
+                if "bootstrapped" in low or "warn" in low or "err" in low:
+                    self._log("[tor] " + line)
+        except Exception:
+            pass
+
+    def _ready(self, stop=None, timeout: float = 20.0) -> bool:
+        """Waits until the control port answers (cookie written)."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if stop is not None and stop.is_set():
+                return False
+            if not self.alive:
+                return False
+            if os.path.exists(TOR_COOKIE) and tor_progress() >= 0:
+                return True
+            time.sleep(0.3)
+        return False
+
+    def wait_bootstrapped(self, stop=None, timeout: float = 420.0) -> bool:
+        """Waits for 100% bootstrap, logging every 10% step. False on timeout or process exit."""
+        if not self._ready(stop):
+            self._log("tor did not open its control port")
+            return False
+        t0, last = time.time(), -10
+        while time.time() - t0 < timeout:
+            if stop is not None and stop.is_set():
+                return False
+            if not self.alive:
+                code = self.proc.returncode if self.proc else "?"
+                self._log(f"tor exited (code {code})")
+                return False
+            p = tor_progress()
+            if p >= 0 and p // 10 > last // 10:
+                self._log(f"tor bootstrap {p}%")
+                last = p
+            if p >= 100:
+                return True
+            time.sleep(0.5)
+        self._log(f"tor did not bootstrap in {int(timeout)} s")
+        return False
+
+    def newnym(self) -> bool:
+        """SIGNAL NEWNYM: marks every current circuit dirty, so new connections use new circuits."""
+        try:
+            reply = tor_control("SIGNAL NEWNYM")
+        except OSError as e:
+            self._log(f"tor circuit reset failed: {e}")
+            return False
+        return bool(reply) and reply[-1].startswith("250")
+
+    def stop(self):
+        p, self.proc = self.proc, None
+        if p is not None:
+            try:
+                p.kill()
+                p.wait(2)
+            except Exception:
+                pass
+        for name in ("lock", "control_auth_cookie"):
+            try:
+                os.remove(os.path.join(DATA_DIR, "tor", name))
+            except OSError:
+                pass
 
 
 # Set at the start of a session, so probes and sing-box talk to the address the core really bound.
@@ -899,11 +1179,10 @@ def aether_args(s, fresh: bool, psi_slot: int = 0):
     r = route_of(s)
     a = ["--config", os.path.join(DATA_DIR, "aether", "aether.toml"),
          "--bind", f"{socks_bind(s)}:{s.socks_port}"]
-    if http_on(s):
+    if aether_http_on(s):
         a += ["--http-proxy", f"{http_bind(s)}:{s.http_port}"]
 
-    a += {"aether_psiphon": ["--psiphon"], "psiphon_only": ["--psiphon-only"], "psiphon_reverse": ["--psiphon-reverse"],
-          "aether_tor": ["--tor"], "tor_only": ["--tor-only"], "tor_reverse": ["--tor-reverse"]}.get(r.name, [])
+    a += {"aether_psiphon": ["--psiphon"], "psiphon_only": ["--psiphon-only"], "psiphon_reverse": ["--psiphon-reverse"]}.get(r.name, [])
 
     if not r.no_warp:
         proto = "masque" if r.reverse else s.protocol  # reverse routes carry MASQUE over HTTP/2
@@ -945,7 +1224,7 @@ def aether_args(s, fresh: bool, psi_slot: int = 0):
     # bypass the tunnel a second time. Proxy mode has no TUN, so there the core keeps the list.
     if s.route_direct.strip() and s.mode != "vpn":
         a += ["--route-direct", csv(s.route_direct)]
-    if s.upstream.strip():
+    if s.upstream.strip() and r.name != "tor_reverse":
         a += ["--upstream", s.upstream.strip()]
 
     if r.psiphon:
@@ -958,26 +1237,9 @@ def aether_args(s, fresh: bool, psi_slot: int = 0):
         a += ["--psiphon-mode", s.psiphon_mode]
         if s.psiphon_region.strip():
             a += ["--psiphon-region", s.psiphon_region.strip().upper()]
-    if r.tor:
-        a += ["--tor-dir", os.path.join(DATA_DIR, "aether", "tor")]
-        if r.name != "tor_only":
-            a += ["--tor-bind", f"{socks_bind(s)}:{TOR_PORT}"]
-        if s.tor_bridges == "always":
-            a.append("--tor-bridges")
-        elif s.tor_bridges == "never":
-            a.append("--no-tor-bridges")
-        elif s.tor_bridges == "custom":
-            # The user's own bridge lines go to a file in torrc shape; empty or unusable text means automatic.
-            txt = tor_file_text(s.tor_custom_bridges)
-            if txt:
-                try:
-                    os.makedirs(os.path.join(DATA_DIR, "aether"), exist_ok=True)
-                    f = os.path.join(DATA_DIR, "aether", "tor-bridges.txt")
-                    with open(f, "w", encoding="utf-8") as fh:
-                        fh.write(txt + "\n")
-                    a += ["--tor-bridge-file", f]
-                except OSError:
-                    pass
+    if r.name == "tor_reverse":
+        # tor.exe already owns the exit; Aether just dials through its loopback SOCKS.
+        a += ["--upstream", f"socks5://127.0.0.1:{TOR_PORT}"]
     if s.perf != "auto":
         a += ["--perf", s.perf]
     a += split_args(s.extra_args)
@@ -1113,10 +1375,12 @@ class Controller(QObject):
         self._td_lock = threading.RLock()
         self._gen = 0                    # bumped on every start, so a late stop() cannot kill a new session
         self._aether = None
+        self._tor = None                 # the tor.exe sidecar (tor routes only)
         self._singbox = None
         self._sb_started = False
         self._tun_busy = False           # the adapter is being recycled: not a crash
         self._gateway = ShareGateway(lambda m: self._log(m))   # one shared address + port (optional)
+        self._http_gw = ShareGateway(lambda m: self._log(m))   # HTTP proxy on http_port for the Tor routes
         self._cur = None                 # settings of the running session
         self._stalls = 0                 # TUN data stalls seen in this session
         self._psiphon_ready = False
@@ -1168,6 +1432,17 @@ class Controller(QObject):
         if self.phase == "connected" and route_of(self.cfg()).family == "aether":
             self._rescan.set()
 
+    def new_circuit(self) -> bool:
+        """Manual SIGNAL NEWNYM: the next connections get fresh circuits (and usually a new exit)."""
+        if self._tor is None or not self._tor.alive:
+            return False
+        self._log("Tor: SIGNAL NEWNYM")
+        if not self._tor.newnym():
+            return False
+        self._log("Tor circuits reset")
+        threading.Thread(target=self._fetch_exit, args=(exit_port(self.cfg()),), daemon=True).start()
+        return True
+
     def shutdown(self):
         """Blocking stop for application exit. Runs once: quit_app, aboutToQuit and main() all call it."""
         if self._closing:
@@ -1202,7 +1477,7 @@ class Controller(QObject):
         self._stalls = 0
         LOCAL["host"] = local_of(socks_bind(s))
         tries = s.tries()
-        if not route_of(s).no_warp and identity_missing() and not _identity_files(_identity_dir()):
+        if route_of(s).family == "aether" and identity_missing() and not _identity_files(_identity_dir()):
             # First registration goes through api.cloudflareclient.com, which the network often resets:
             # give it more attempts before giving up.
             tries = max(tries, 8)
@@ -1240,12 +1515,17 @@ class Controller(QObject):
                     self._log(f"Connected via {active_label(s)}")
                     threading.Thread(target=self._after_connect, args=(exit_port(s),), daemon=True).start()
                     stats_stop = threading.Event()
+                    rot_stop = threading.Event()
+                    if route_of(s).tor and s.tor_rotate_min > 0:
+                        threading.Thread(target=self._rotate_loop, args=(s, rot_stop), daemon=True,
+                                         name="8vpn-rotate").start()
                     if s.mode == "vpn":
                         threading.Thread(target=self._stats, args=(stats_stop,), daemon=True, name="8vpn-stats").start()
                     try:
                         reason = self._monitor(s)
                     finally:
                         stats_stop.set()
+                        rot_stop.set()
                     if self._stop.is_set():
                         break
                     self._log(f"link lost: {reason}")
@@ -1336,11 +1616,26 @@ class Controller(QObject):
             self._log(f"could not open the shared port: {err}")
             raise Fatal("share_all_failed")
 
+    def _start_http_gateway(self, s):
+        """On the routes where Tor is the exit, Aether gets no --http-proxy, so the app itself publishes
+        http_port (SOCKS5 + HTTP in one port, forwarding to the Tor exit)."""
+        self._http_gw.stop()
+        if not http_on(s) or aether_http_on(s):
+            return
+        port = s.http_port
+        if port_open(port) and s.free_ports:
+            free_port(port, self._log)
+        if port_open(port):
+            self._log(f"HTTP port {port} is in use")
+            raise Fatal("port_busy")
+        err = self._http_gw.start(clean_host(http_bind(s)), port, LOCAL["host"], exit_port(s))
+        if err:
+            self._log(f"could not open the HTTP proxy: {err}")
+            raise Fatal("port_busy")
+
     def _bring_up(self, s, fresh: bool) -> bool:
         if not IS_WIN:
             raise Fatal("windows_only")
-        if not os.path.exists(AETHER_EXE):
-            raise Fatal("core_missing")
         vpn = s.mode == "vpn"
         if vpn:
             if not (os.path.exists(SINGBOX_EXE) and os.path.exists(WINTUN_DLL)):
@@ -1348,9 +1643,17 @@ class Controller(QObject):
             if not is_admin():
                 raise Fatal("need_admin")
         r = route_of(s)
+        if r.name != "tor_only" and not os.path.exists(AETHER_EXE):
+            raise Fatal("core_missing")
+        if r.tor and not os.path.exists(TOR_EXE):
+            raise Fatal("tor_missing")
         ports = {s.socks_port, exit_port(s)}
         if http_on(s):
             ports.add(s.http_port)
+        if r.tor:
+            ports.add(CTL_PORT)
+        if r.name == "tor_reverse":
+            ports.add(TOR_PORT)
         if s.free_ports and any(port_open(p) for p in ports):
             kill_leftovers(self._log)
             time.sleep(0.5)
@@ -1364,13 +1667,30 @@ class Controller(QObject):
         self._psiphon_ready = False
         self._socks_ready = False
         self._datastore_failed = False
+        self._tor = None
 
-        # 1) Aether
-        if not self._launch_core(s, fresh):
-            return False
-        self._log("core is ready")
+        # 1) Tor: the app owns tor.exe, a real Tor with a control port (SIGNAL NEWNYM).
+        if r.name == "tor_only":
+            if not self._start_tor(s, "only"):
+                return False
+        elif r.name == "aether_tor":
+            # Tor is the exit and Aether dials through it, so Tor must be up first.
+            if not self._start_tor(s, "chain", through=f"{local_of(socks_bind(s))}:{s.socks_port}"):
+                return False
+        elif r.name == "tor_reverse":
+            if not self._start_tor(s, "reverse"):
+                return False
 
-        # 2) mode specific part
+        # 2) Aether (tor_only needs nothing but tor.exe)
+        if r.name != "tor_only":
+            if not self._launch_core(s, fresh):
+                return False
+            self._log("core is ready")
+
+        # 3) the app's own HTTP proxy on the Tor routes (Aether is not the exit there)
+        self._start_http_gateway(s)
+
+        # 4) mode specific part
         if vpn:
             return self._start_tun(s) and self._after_tun(s)
         if s.system_proxy:
@@ -1379,6 +1699,27 @@ class Controller(QObject):
             self._proxy_on = True
             self._log(f"system proxy set to {addr}")
         return True
+
+    def _start_tor(self, s, mode: str, through=None) -> bool:
+        """Starts tor.exe and waits until it really carries data, trying a plain connection first
+        when the bridge mode is "auto" (the built-in obfs4 set is the fallback)."""
+        bridges, source = bridge_plan(s)
+        tries = [bridges] if bridges is not None else [None, builtin_bridges()]
+        for i, lines in enumerate(tries):
+            self._tor = TorCore(self._log)
+            if bridges is None and i > 0:
+                self._log("Tor could not connect plainly: trying the built-in obfs4 bridges")
+            self._tor.start(s, mode, through, lines, source)
+            # A direct connection either works quickly or is blocked: do not wait 7 minutes for it.
+            if self._tor.wait_bootstrapped(self._stop, 90 if lines is None else 360):
+                self._log("Tor is ready" + ("" if not lines else f" ({len(lines)} bridges)"))
+                return True
+            self._tor.stop()
+            if self._stop.is_set() or bridges is not None:
+                break
+        self._tor = None
+        self._log("Tor did not connect")
+        return False
 
     def _launch_core(self, s, fresh: bool) -> bool:
         """Starts aether.exe and waits until the exit port really carries data."""
@@ -1596,6 +1937,20 @@ class Controller(QObject):
         self._fetch_exit(port)
         self._speed_test(port)
 
+    def _rotate_loop(self, s, stop_ev):
+        """SIGNAL NEWNYM every tor_rotate_min minutes: current circuits are marked dirty, so new
+        connections are built over fresh circuits (usually a new exit IP)."""
+        every = max(int(s.tor_rotate_min), 1) * 60
+        self._log(f"Tor rotation is on: a new circuit every {s.tor_rotate_min} min")
+        while not stop_ev.wait(every) and not self._stop.is_set():
+            if self._tor is None or not self._tor.alive:
+                continue
+            if self._tor.newnym():
+                self._log("Tor rotation: circuits reset (SIGNAL NEWNYM)")
+                self._fetch_exit(exit_port(s))
+            else:
+                self._log("Tor rotation: could not reset the circuits")
+
     def _fetch_exit(self, port):
         # The tunnel (especially Psiphon) may need a moment: retry a few times before giving up.
         r = None
@@ -1690,7 +2045,10 @@ class Controller(QObject):
     def _core_dead(self, s) -> str:
         if self._core_busy:
             return ""
-        if self._aether is None or self._aether.poll() is not None:
+        r = route_of(s)
+        if r.name != "tor_only" and (self._aether is None or self._aether.poll() is not None):
+            return "r_core"
+        if r.tor and (self._tor is None or not self._tor.alive):
             return "r_core"
         if s.mode == "vpn" and not self._tun_busy \
                 and (self._singbox is None or self._singbox.poll() is not None):
@@ -1758,8 +2116,12 @@ class Controller(QObject):
 
     def _teardown(self):
         with self._td_lock:
-            # TUN first (removes the routes), then the core, then the system proxy.
+            # TUN first (removes the routes), then the cores, then the system proxy.
             had = False
+            tor, self._tor = self._tor, None
+            if tor is not None:
+                had = True
+                tor.stop()
             for attr in ("_singbox", "_aether"):
                 p = getattr(self, attr)
                 setattr(self, attr, None)
@@ -1769,6 +2131,7 @@ class Controller(QObject):
             if self._proxy_on:
                 restore_system_proxy()
                 self._proxy_on = False
+            self._http_gw.stop()
             if IS_WIN and had:  # Psiphon/Tor helpers can outlive aether.exe and keep ports busy
                 kill_leftovers(lambda m: None)
 

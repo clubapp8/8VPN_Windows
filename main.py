@@ -472,13 +472,15 @@ class HomePage(QWidget):
         al.setContentsMargins(0, 2, 0, 0)
         al.setSpacing(8)
         self.b_test, self.b_rescan = Btn("", "tonal", icon="bolt"), Btn("", "tonal", icon="refresh")
-        for b in (self.b_test, self.b_rescan):
+        self.b_newnym = Btn("", "tonal", icon="refresh")
+        for b in (self.b_test, self.b_rescan, self.b_newnym):
             al.addWidget(b)
         self.test_lbl = label("", "hint")
         al.addWidget(self.test_lbl)
         al.addStretch()
         self.b_test.clicked.connect(self.run_ping)
         self.b_rescan.clicked.connect(self.ctl.rescan)
+        self.b_newnym.clicked.connect(self.ctl.new_circuit)
         self.pinged.connect(self.on_pinged)
         v.addWidget(self.actions)
 
@@ -543,6 +545,7 @@ class HomePage(QWidget):
         self.b_set.setToolTip(L("settings"))
         self.b_test.setText(L("ping_testing") if self._testing else L("ping_test"))
         self.b_rescan.setText(L("rescan"))
+        self.b_newnym.setText(L("new_circuit"))
         for key, (lab, _) in self.st.items():
             lab.setText(L(key))
         fam = core.route_of(S).family
@@ -571,6 +574,7 @@ class HomePage(QWidget):
             self.proxy_card.update_rows(cf, live)
         self.actions.setVisible(live)
         self.b_rescan.setVisible(core.route_of(cf).family == "aether")
+        self.b_newnym.setVisible(core.route_of(cf).family == "tor")
         self.hint.setVisible(not idle)
         self.hint.setText(L("locked_hint"))
         self.panel.setVisible(self._panel_open and idle)
@@ -670,10 +674,21 @@ class HomePage(QWidget):
             add(field(L("psiphon_mode"), Chips([("auto", L("auto")), ("cdn", "CDN")], S.psiphon_mode, lambda x: self.put(psiphon_mode=x))))
         else:
             add(route(("tor_only", "tor_reverse")))
-            add(field(L("bridges"), Chips([("auto", L("auto")), ("always", L("always")), ("never", L("never")),
+            add(field(L("bridges"), Chips([("auto", L("auto")), ("builtin", L("builtin")), ("never", L("never")),
                                            ("custom", L("bridges_custom"))], S.tor_bridges, lambda x: self.put(tor_bridges=x))))
             if S.tor_bridges == "custom":
                 add(BridgeEditor(self.idle))
+            elif S.tor_bridges == "builtin":
+                add(label(L("bridges_builtin_note"), "hint", True))
+            sp = QSpinBox()
+            sp.setRange(0, 1440)
+            sp.setValue(int(S.tor_rotate_min))
+            sp.setSpecialValueText(L("rotation_off"))
+            sp.setSuffix(" min")
+            sp.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+            sp.setToolTip(L("rotation_note"))
+            sp.valueChanged.connect(lambda v: S.set(tor_rotate_min=int(v)))
+            add(field(L("rotation"), sp))
 
     def put(self, **kw):
         if self.idle:
@@ -951,10 +966,17 @@ class SettingsPage(QWidget):
 
         elif sec == "tor":
             g = new_card()
-            chips(g, L("bridges"), "tor_bridges", [("auto", L("auto")), ("always", L("always")), ("never", L("never")),
+            chips(g, L("bridges"), "tor_bridges", [("auto", L("auto")), ("builtin", L("builtin")), ("never", L("never")),
                                                    ("custom", L("bridges_custom"))], False)
             if S.tor_bridges == "custom":
                 g.addWidget(BridgeEditor(True))
+            elif S.tor_bridges == "builtin":
+                g.addWidget(label(L("bridges_builtin_note"), "hint", True))
+            sp = number(g, L("rotation"), "tor_rotate_min", 0, 1440)
+            sp.setSpecialValueText(L("rotation_off"))
+            sp.setSuffix(" min")
+            g.addWidget(label(L("rotation_note"), "hint", True))
+            action(g, "refresh", L("new_circuit"), self.ctl.new_circuit, enabled=self.ctl.phase == "connected")
 
         elif sec == "advanced":
             g = new_card()
