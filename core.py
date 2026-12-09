@@ -412,6 +412,16 @@ def local_of(bind: str) -> str:
 # The WARP identity (aether*.toml) is created through api.cloudflareclient.com, which filtering often resets.
 # Once one exists it is copied to a folder that "Clear cache" does not touch and restored when it is missing.
 def _aether_dir(): return os.path.join(DATA_DIR, "aether")
+
+
+def _clear_aether_sni_cache():
+    """Forgets the server name (SNI) Aether saved for the old network, so the next start tests the
+    names again instead of trusting one chosen elsewhere (the core keeps it next to its
+    last-connection file). The core never needs the file to exist."""
+    try:
+        os.remove(os.path.join(_aether_dir(), "aether-lastconn-sni.toml"))
+    except OSError:
+        pass
 def _identity_dir(): return os.path.join(DATA_DIR, "identity")
 
 
@@ -1986,16 +1996,21 @@ class Controller(QObject):
                     self.speed.emit(-1)
                     self._teardown()
                     if reason == "network":
-                        # Wi-Fi <-> Ethernet (or a new router): the old sockets are dead, so reconnect
-                        # at once with quick reconnect instead of waiting for the pings to fail.
+                        # Wi-Fi <-> Ethernet (or a new router / another operator): the old sockets are
+                        # dead, and the gateway and server name that suited the old network may be a
+                        # poor (or blocked) choice on the new one, so reconnect at once with a fresh
+                        # scan and without the saved server name.
                         self.message.emit("r_network")
-                        self._log("Network changed: reconnecting right away")
+                        self._log("Network changed: reconnecting right away with a fresh scan")
+                        force_fresh = True
+                        _clear_aether_sni_cache()
                         self._sleep(s.retry_s())
                         continue
                     if reason == "rescan":
                         self.message.emit("r_rescan")
                         self._log("Rescan requested: restarting the core with a fresh scan")
                         force_fresh = True
+                        _clear_aether_sni_cache()
                         self._sleep(1.0)
                         continue
                     self.message.emit(reason)
