@@ -26,7 +26,8 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from gateway import ShareGateway
 
 APP_NAME = "8VPN"
-VERSION = "8.9"
+VERSION = "8.10"
+AETHER_CORE_VERSION = "v2.8.8"   # the Aether core (clubapp8/8_Aether) shown in Settings and About
 TELEGRAM = "https://t.me/Clubapp8"
 
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
@@ -415,13 +416,46 @@ def _aether_dir(): return os.path.join(DATA_DIR, "aether")
 
 
 def _clear_aether_sni_cache():
-    """Forgets the server name (SNI) Aether saved for the old network, so the next start tests the
-    names again instead of trusting one chosen elsewhere (the core keeps it next to its
-    last-connection file). The core never needs the file to exist."""
+    """Forgets what the core saved for the old network: the last working gateway and the server name
+    (SNI) that passed the test there (aether-lastconn*.toml and aether-sni*.toml in the core folder), so the
+    next start scans and tests again instead of trusting a choice made on another network. The WARP
+    identity, Psiphon and Tor data are not touched. The core never needs these files to exist."""
     try:
-        os.remove(os.path.join(_aether_dir(), "aether-lastconn-sni.toml"))
+        for n in os.listdir(_aether_dir()):
+            if n.startswith("aether-lastconn") or n.startswith("aether-sni"):
+                try:
+                    os.remove(os.path.join(_aether_dir(), n))
+                except OSError:
+                    pass
     except OSError:
         pass
+
+
+def clear_cache_if_new_network(log=None):
+    """A session that starts on another network than the previous one (new Wi-Fi, another router, cable
+    after Wi-Fi) begins with that cache cleared. Same network: the cache stays, so a quick reconnect works."""
+    try:
+        sig = net_signature()
+        if not sig:
+            return
+        sig = "|".join(sig)
+        p = os.path.join(DATA_DIR, "net_state.json")
+        try:
+            with open(p, encoding="utf-8") as f:
+                last = json.load(f).get("last")
+        except (OSError, ValueError):
+            last = None
+        if last != sig:
+            _clear_aether_sni_cache()
+            if log:
+                log("New network: saved gateway and server name cleared")
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump({"last": sig}, f)
+    except Exception:
+        pass
+
+
 def _identity_dir(): return os.path.join(DATA_DIR, "identity")
 
 
@@ -1952,6 +1986,7 @@ class Controller(QObject):
         ever_up = force_fresh = False
         self._psi_slot = 0
         self._net_changed.clear()
+        clear_cache_if_new_network(self._log)
         watch_stop = threading.Event()
         threading.Thread(target=self._watch_net, args=(watch_stop,), daemon=True, name="8vpn-netwatch").start()
         if s.keep_awake:
@@ -2534,6 +2569,10 @@ class Controller(QObject):
                 if last and cur != last and self.phase == "connected" and time.time() - self._connected_at > 3:
                     self._log(f"Default network changed ({last[1]} -> {cur[1]})")
                     self._net_changed.set()
+                elif last and cur != last:
+                    # still connecting (or paused) when the network changed: the saved gateway and
+                    # server name belong to the old network, so they are cleared here as well
+                    _clear_aether_sni_cache()
                 last = cur
             stop_ev.wait(3)
 

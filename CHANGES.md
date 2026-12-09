@@ -1,3 +1,12 @@
+# 8VPN Windows 8.10 (matches Android 8.10)
+
+- Aether core: built from `clubapp8/8_Aether` (workflow + `prepare_core.py`); version **v2.8.8** shown in Settings > Core and in About (`core.AETHER_CORE_VERSION`).
+- **SNI custom** switch under the options button on the home screen (Aether + MASQUE / MiM): on = custom names (default chatgpt.com), off = Auto. The SNI modes (Auto / Base / Custom) stay in Settings > Core.
+- Network change: reconnect at once with a fresh scan and **clear the saved gateway + SNI** (`aether-lastconn*`, `aether-sni*`; WARP identity untouched). Also cleared when the network changes while still connecting, and when a session starts on a different network than the previous one (`net_state.json`).
+- Version 8.10 in `core.py`, workflow, installer.
+
+Not run on real Windows. Check: `python tools/check_i18n.py` OK, `py_compile` OK.
+
 # Fix: Firefox VPN says "Connected" but the data barely moves
 
 ## Problem (from the logs)

@@ -563,11 +563,15 @@ class HomePage(QWidget):
         self.setup, sv = card((12, 12, 12, 12), 10)
         self.summary = SummaryRow(self.toggle_panel)
         self.hint = label("", "hint", True)
+        self.sni_box = QWidget()           # "SNI custom" switch under the options button (Android 8.10)
+        self.sni_l = QVBoxLayout(self.sni_box)
+        self.sni_l.setContentsMargins(2, 0, 2, 0)
+        self.sni_l.setSpacing(8)
         self.panel = QWidget()
         self.panel_l = QVBoxLayout(self.panel)
         self.panel_l.setContentsMargins(2, 0, 2, 0)
         self.panel_l.setSpacing(12)
-        for w in (self.seg_fam, self.summary, self.hint, self.panel):
+        for w in (self.seg_fam, self.summary, self.hint, self.sni_box, self.panel):
             sv.addWidget(w)
         self.fx_chip = FxSummaryChip()      # email + data left of the active Firefox account (hidden on other routes)
         v.addWidget(self.fx_chip)
@@ -737,6 +741,7 @@ class HomePage(QWidget):
 
     # ---- panel
     def build_panel(self):
+        self.build_sni()
         while self.panel_l.count():
             it = self.panel_l.takeAt(0)
             if it.widget():
@@ -770,6 +775,33 @@ class HomePage(QWidget):
                 add(field(L("fx_location"), FxCountryRow(self.pick_fx_country, self.idle)))
             else:
                 add(label(L("fx_mode_%s_hint" % S.fx_mode), "hint", True))
+
+    def build_sni(self):
+        """One switch under the options button: on = the MASQUE handshake uses your SNI names (default
+        chatgpt.com), so Wi-Fi / ADSL lines that connect only with a custom name work at once."""
+        while self.sni_l.count():
+            it = self.sni_l.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        r = core.route_of(S)
+        show = r.family == "aether" and S.protocol in ("masque", "mim")
+        self.sni_box.setVisible(show)
+        if not show:
+            return
+        on = S.sni_mode == "custom"
+        row = SwitchRow(L("sni_custom_btn"), on, self.toggle_sni)
+        row.setEnabled(self.idle)
+        self.sni_l.addWidget(row)
+        if on:
+            self.sni_l.addWidget(SniEditor(self.idle))
+        else:
+            self.sni_l.addWidget(label(L("sni_custom_off_note"), "hint", True))
+
+    def toggle_sni(self, v):
+        if not self.idle:
+            return
+        lst = S.sni_list if (not v or core.sni_names(S.sni_list)) else core.DEFAULTS["sni_list"]
+        self.put(sni_mode="custom" if v else "auto", sni_list=lst)
 
     def pick_fx_country(self):
         if self.idle:
@@ -1096,6 +1128,7 @@ class SettingsPage(QWidget):
 
         elif sec == "core":
             g = new_card()
+            g.addWidget(label(f'{L("core_version")}: {core.AETHER_CORE_VERSION}', "hint", True))
             chips(g, L("protocol"), "protocol", core.PROTOCOLS)
             chips(g, L("transport"), "carrier", [("h3", "HTTP/3 (QUIC)"), ("h2", "HTTP/2 (TCP)")], False)
             if S.protocol in ("masque", "mim"):
@@ -1355,7 +1388,7 @@ class AboutPage(QWidget):
         ver = read_versions()
         unknown = L("version_unknown")
         info, il = card((16, 16, 16, 16), 14)
-        for title, val in ((L("app_version"), VERSION), (L("core_version"), ver.get("aether", unknown)),
+        for title, val in ((L("app_version"), VERSION), (L("core_version"), core.AETHER_CORE_VERSION),
                            (L("singbox_version"), ver.get("singbox", unknown))):
             row = QHBoxLayout()
             lab = QLabel(title)

@@ -1,6 +1,6 @@
 ; Inno Setup script - built by the GitHub workflow
 #ifndef AppVersion
-  #define AppVersion "8.9"
+  #define AppVersion "8.10"
 #endif
 
 [Setup]
