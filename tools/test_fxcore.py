@@ -101,7 +101,7 @@ def main():
     d.d.update(fx_mode="pick", fx_country="", fx_transport="h9", fx_alert_percent=500, fx_ping_fails=0)
     d.save = lambda: None
     d._migrate(); d._sanitize()
-    assert d.d["schema"] == core.SCHEMA == 6
+    assert d.d["schema"] == core.SCHEMA == 7
     assert d.d["fx_mode"] == "auto" and d.d["fx_transport"] == "h2"
     assert d.d["fx_alert_percent"] == 100 and d.d["fx_ping_fails"] == 1
     assert core.ROUTES["firefox"].usesFirefox and core.ROUTES["aether_firefox"].usesFirefox
@@ -117,7 +117,7 @@ def main():
     with open(core.SETTINGS_FILE, "w", encoding="utf-8") as f:
         json.dump({"language": "en", "schema": 4, "route": "tor_only"}, f)
     old = core.Settings()
-    assert old.route == "tor_only" and old.fx_alert_percent == 90 and old.schema == 6
+    assert old.route == "tor_only" and old.fx_alert_percent == 90 and old.schema == 7
 
     # ---- FirefoxCore against the mock API
     srv = HTTPServer(("127.0.0.1", 0), H)

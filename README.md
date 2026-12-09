@@ -52,7 +52,7 @@ Proxy mode : Windows system proxy → Aether HTTP 127.0.0.1:1822 → Internet
 ### Cores and components
 | Component | What it does here | Link |
 |---|---|---|
-| **Aether** (built from [clubapp8/Aether](https://github.com/clubapp8/Aether) `main`, the same core as the Android app; based on CluvexStudio/Aether) | The main core: WARP / WireGuard / MASQUE tunnels, SOCKS5 and HTTP proxy, Psiphon and Tor routes | https://github.com/CluvexStudio/Aether |
+| **Aether** (built from [clubapp8/8Aether](https://github.com/clubapp8/8Aether) `main`, the same core as the Android app; based on CluvexStudio/Aether) | The main core: WARP / WireGuard / MASQUE tunnels, SOCKS5 and HTTP proxy, Psiphon and Tor routes | https://github.com/CluvexStudio/Aether |
 | **sing-box** (1.13.21) | Creates the TUN device and routes all system traffic into Aether in VPN mode | https://github.com/SagerNet/sing-box |
 | **Wintun** (0.14.1) | Virtual network adapter driver for Windows | https://www.wintun.net |
 | **Psiphon tunnel core** | Circumvention transport used by the Psiphon routes | https://github.com/Psiphon-Labs/psiphon-tunnel-core |
@@ -121,7 +121,7 @@ Proxy mode : Windows system proxy → Aether HTTP 127.0.0.1:1822 → Internet
 ### هسته‌ها و اجزای استفاده‌شده
 | جزء | نقش در برنامه | لینک |
 |---|---|---|
-| **Aether** (ساخته‌شده از [clubapp8/Aether](https://github.com/clubapp8/Aether) شاخه‌ی `main`، همان هسته‌ی نسخه‌ی اندروید) | هسته‌ی اصلی: تونل‌های WARP / WireGuard / MASQUE، پروکسی SOCKS5 و HTTP، مسیرهای Psiphon و Tor | https://github.com/CluvexStudio/Aether |
+| **Aether** (ساخته‌شده از [clubapp8/8Aether](https://github.com/clubapp8/8Aether) شاخه‌ی `main`، همان هسته‌ی نسخه‌ی اندروید) | هسته‌ی اصلی: تونل‌های WARP / WireGuard / MASQUE، پروکسی SOCKS5 و HTTP، مسیرهای Psiphon و Tor | https://github.com/CluvexStudio/Aether |
 | **sing-box** (نسخه‌ی 1.13.21) | در حالت VPN دستگاه TUN را می‌سازد و کل ترافیک سیستم را به Aether می‌فرستد | https://github.com/SagerNet/sing-box |
 | **Wintun** (نسخه‌ی 0.14.1) | درایور کارت شبکه‌ی مجازی ویندوز | https://www.wintun.net |
 | **Psiphon tunnel core** | ترنسپورت دورزدن فیلترینگ برای مسیرهای Psiphon | https://github.com/Psiphon-Labs/psiphon-tunnel-core |

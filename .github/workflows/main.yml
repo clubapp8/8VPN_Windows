@@ -5,7 +5,7 @@ on:
     inputs:
       aether_repo:
         description: "Aether repository (same as the Android app; use your own fork if you changed the core)"
-        default: "clubapp8/Aether"
+        default: "clubapp8/8Aether"
       aether_ref:
         description: "Aether tag, branch or full commit hash"
         default: "main"
@@ -22,7 +22,7 @@ on:
     tags: ["v*"]
 
 env:
-  AETHER_REPO: ${{ inputs.aether_repo || 'clubapp8/Aether' }}
+  AETHER_REPO: ${{ inputs.aether_repo || 'clubapp8/8Aether' }}
   AETHER_REF: ${{ inputs.aether_ref || 'main' }}
   SINGBOX_VERSION: ${{ inputs.singbox_version || '1.13.21' }}
   WINTUN_VERSION: "0.14.1"
@@ -85,7 +85,7 @@ jobs:
           path: fxcore-dist/
           if-no-files-found: error
 
-  # Aether core: built from source, the same repository and ref as the Android app (clubapp8/Aether@main).
+  # Aether core: built from source, the same repository and ref as the Android app (clubapp8/8Aether@main).
   # Psiphon and Lyrebird (the pt/ folder) come from the repo's own scripts, exactly like on Android.
   aether-pt:
     name: Aether transports (psiphon + lyrebird, windows-amd64)

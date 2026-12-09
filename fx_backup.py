@@ -8,6 +8,8 @@ Empty password = plain zip (the core's own format, `.zip`); otherwise encrypted 
 error_key values are i18n keys (fx_backup_failed / fx_backup_read_failed / fx_backup_not_backup /
 fx_backup_wrong / fx_acc_err_unreachable).
 """
+import io
+import zipfile
 from datetime import datetime
 
 import fx_backup_crypto as C
@@ -30,6 +32,27 @@ class BackupRead:
         return self.status in ("plain", "decrypted")
 
 
+def portable_zip(z: bytes) -> bytes:
+    """The same zip with '/' in every entry name. A Go core on Windows can write '\\' there, which the
+    Android core (Linux) does not find; '/' is what the zip format says and works on both. Anything that
+    is not a readable zip, or already clean, is returned unchanged."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(z)) as src:
+            infos = src.infolist()
+            if not any("\\" in i.filename for i in infos):
+                return z
+            out = io.BytesIO()
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+                for i in infos:
+                    name = i.filename.replace("\\", "/")
+                    n = zipfile.ZipInfo(name, i.date_time)
+                    n.compress_type, n.external_attr = zipfile.ZIP_DEFLATED, i.external_attr
+                    dst.writestr(n, b"" if name.endswith("/") else src.read(i))
+            return out.getvalue()
+    except Exception:
+        return z
+
+
 def password_ok(password: str, repeat: str) -> bool:
     """Same rule as Android: empty (plain backup) or >= 6 chars and both entries equal."""
     return password == "" or (len(password) >= C.MIN_PASSWORD and password == repeat)
@@ -47,6 +70,7 @@ def make_backup(core, password: str = "", today=None) -> BackupFile:
         z = core.backup_export()
         if not z:
             return BackupFile(error_key="fx_backup_failed")
+        z = portable_zip(z)
         return BackupFile(True, C.encrypt(z, password) if password else z, file_name(password, today))
     except Exception:
         return BackupFile(error_key="fx_backup_failed")
@@ -61,8 +85,8 @@ def read_backup(blob: bytes, password=None) -> BackupRead:
         z = C.decrypt(blob, password)
         if z is None:
             return BackupRead("wrong_password")
-        return BackupRead("decrypted", z) if C.is_zip(z) else BackupRead("not_backup")
-    return BackupRead("plain", blob) if C.is_zip(blob) else BackupRead("not_backup")
+        return BackupRead("decrypted", portable_zip(z)) if C.is_zip(z) else BackupRead("not_backup")
+    return BackupRead("plain", portable_zip(blob)) if C.is_zip(blob) else BackupRead("not_backup")
 
 
 READ_ERROR_KEY = {"wrong_password": "fx_backup_wrong", "not_backup": "fx_backup_not_backup"}

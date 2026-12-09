@@ -1,6 +1,6 @@
 """Lays out ./core (used by the GitHub workflow): Aether, sing-box, Wintun and fxcore.
 
-Aether is built from source by the workflow (same repository and ref as the Android app, clubapp8/Aether@main)
+Aether is built from source by the workflow (same repository and ref as the Android app, clubapp8/8Aether@main)
 and arrives in ./aether-dist (aether.exe, aether.exe.sha256, aether.ref and pt/). If ./aether-dist is missing,
 AETHER_FROM_RELEASE=1 falls back to the upstream CluvexStudio release zip named by AETHER_REF (local use only).
 
@@ -18,7 +18,7 @@ import sys
 import urllib.request
 import zipfile
 
-AETHER_REPO = os.environ.get("AETHER_REPO", "clubapp8/Aether")
+AETHER_REPO = os.environ.get("AETHER_REPO", "clubapp8/8Aether")
 AETHER_REF = os.environ.get("AETHER_REF", "main")  # branch, tag or commit of AETHER_REPO
 AETHER_RELEASE_TAG = os.environ.get("AETHER_RELEASE_TAG", "v2.4.8")  # only for AETHER_FROM_RELEASE=1
 SINGBOX_VERSION = os.environ.get("SINGBOX_VERSION", "1.13.21")

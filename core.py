@@ -26,7 +26,7 @@ from PyQt6.QtCore import QObject, pyqtSignal
 from gateway import ShareGateway
 
 APP_NAME = "8VPN"
-VERSION = "8.8"
+VERSION = "8.9"
 TELEGRAM = "https://t.me/Clubapp8"
 
 NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
@@ -132,7 +132,7 @@ DEFAULTS = {
     "fx_alert_percent": 90,      # alert when an account used this share of its data (0 = alerts off)
     "schema": 0,
 }
-SCHEMA = 6
+SCHEMA = 7
 
 PROTOCOLS = [
     ("wg", "WireGuard"),
@@ -258,7 +258,9 @@ class Settings:
              pings, fresh scan after a drop)
           4: TUN stack back to the new default (mixed) - gVisor was the old default and is slower
           5: mixed stays the TUN stack (system TCP + gVisor UDP: the fastest one on Windows)
-          6: Firefox VPN settings (fx_*) appear; nothing is reset, missing keys already hold their defaults"""
+          6: Firefox VPN settings (fx_*) appear; nothing is reset, missing keys already hold their defaults
+          7: the MASQUE server name (SNI) goes to auto on every install and update, whatever it was before
+             (custom or base); the custom list text is kept"""
         d = self.d
         old = d.get("schema", 0)
         if old < SCHEMA:
@@ -268,6 +270,8 @@ class Settings:
                     d[k] = DEFAULTS[k]
             if old < 5:
                 d["tun_stack"] = DEFAULTS["tun_stack"]
+            if old < 7:
+                d["sni_mode"] = DEFAULTS["sni_mode"]
             d["schema"] = SCHEMA
             self.save()
 
