@@ -242,7 +242,7 @@ class FxCountryRow(Btn):
         self.setEnabled(enabled)
         self.clicked.connect(on_click)
         from fx_locations_ui import location_name
-        cc = S.fx_country
+        cc = S.fx_country if S.fx_mode == "pick" else ""   # like the Psiphon region row: empty until a location is chosen
         h = QHBoxLayout(self)
         h.setContentsMargins(14, 8, 14, 8)
         h.setSpacing(12)
@@ -770,10 +770,10 @@ class HomePage(QWidget):
                 add(BridgeEditor(self.idle))
         if r.usesFirefox:
             add(field(L("fx_server"), Chips([("auto", L("fx_mode_auto")), ("fast", L("fx_mode_fast")), ("pick", L("fx_mode_pick"))],
-                                            S.fx_mode, lambda x: self.put(fx_mode=x))))
-            if S.fx_mode == "pick":
-                add(field(L("fx_location"), FxCountryRow(self.pick_fx_country, self.idle)))
-            else:
+                                            S.fx_mode, self.pick_fx_mode)))
+            # always visible (like the Psiphon region): choosing a location switches the server to "Choose"
+            add(field(L("fx_location"), FxCountryRow(self.pick_fx_country, self.idle)))
+            if S.fx_mode != "pick":
                 add(label(L("fx_mode_%s_hint" % S.fx_mode), "hint", True))
 
     def build_sni(self):
@@ -803,10 +803,21 @@ class HomePage(QWidget):
         lst = S.sni_list if (not v or core.sni_names(S.sni_list)) else core.DEFAULTS["sni_list"]
         self.put(sni_mode="custom" if v else "auto", sni_list=lst)
 
+    def pick_fx_mode(self, mode):
+        """Auto / Fast / Choose chip. "Choose" without a location yet opens the list first: the
+        settings drop "pick" back to "auto" while no country is set, so the chip could never stay on it."""
+        if not self.idle:
+            return
+        if mode == "pick" and len(S.fx_country or "") != 2:
+            self.pick_fx_country()
+        else:
+            self.put(fx_mode=mode)
+
     def pick_fx_country(self):
         if self.idle:
             from fx_locations_ui import FxLocationSheet
-            FxLocationSheet(self.win, S.fx_country, lambda cc: self.put(fx_country=cc)).exec()
+            FxLocationSheet(self.win, S.fx_country if S.fx_mode == "pick" else "",
+                            lambda cc: self.put(fx_mode="pick", fx_country=cc)).exec()   # picking selects "Choose" itself
 
     def put(self, **kw):
         if self.idle:
@@ -949,9 +960,20 @@ class SettingsPage(QWidget):
         b, svc = self.fx_service()
         FxAccountsSheet(self.win, b, svc, usage=self.win.fx_usage).exec()
 
+    def pick_fx_mode(self, mode):
+        if mode == "pick" and len(S.fx_country or "") != 2:
+            self.pick_fx_country()     # no location yet: "pick" would be reset to "auto", so ask first
+        else:
+            self.put("fx_mode", mode, True)
+
     def pick_fx_country(self):
         from fx_locations_ui import FxLocationSheet
-        FxLocationSheet(self.win, S.fx_country, lambda cc: self.put("fx_country", cc, True)).exec()
+
+        def chosen(cc):
+            S.set(fx_mode="pick", fx_country=cc)      # both together (see Settings._sanitize)
+            self.build()
+            self.win.home.refresh()
+        FxLocationSheet(self.win, S.fx_country if S.fx_mode == "pick" else "", chosen).exec()
 
     def run_fx_ping(self):
         """Delay test of every Firefox location (needs the running tunnel; the core answers 409 when it is off)."""
@@ -983,10 +1005,10 @@ class SettingsPage(QWidget):
         action(g, "lock", L("fx_account_card"), self.open_fx_accounts, chevron=True)
         g.addWidget(label(L("fx_account_card_hint"), "hint", True))
         g = new_card()
-        chips(g, L("fx_server"), "fx_mode", [("auto", L("fx_mode_auto")), ("fast", L("fx_mode_fast")), ("pick", L("fx_mode_pick"))])
+        g.addWidget(field(L("fx_server"), Chips([("auto", L("fx_mode_auto")), ("fast", L("fx_mode_fast")), ("pick", L("fx_mode_pick"))],
+                                                S.fx_mode, self.pick_fx_mode)))
         g.addWidget(label(L("fx_mode_%s_hint" % S.fx_mode), "hint", True))
-        if S.fx_mode == "pick":
-            g.addWidget(FxCountryRow(self.pick_fx_country))
+        g.addWidget(FxCountryRow(self.pick_fx_country))   # always visible; choosing a location selects "Choose"
         g = new_card()
         chips(g, L("transport"), "fx_transport", [("h2", "HTTP/2 (TCP)"), ("h3", "HTTP/3 (QUIC)")])
         chips(g, L("ipv"), "fx_ip_version", [("auto", L("auto")), ("ipv4", "IPv4"), ("ipv6", "IPv6")])

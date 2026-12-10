@@ -1,5 +1,6 @@
 # 8VPN Windows 8.10 (matches Android 8.10)
 
+- Firefox server: "Choose" now works. Tapping it without a saved location opens the location list first (before, the setting fell back to Auto at once). A location row is always shown under Auto / Fast / Choose (Home and Settings); picking a location switches the server to Choose by itself.
 - Aether core: built from `clubapp8/8_Aether` (workflow + `prepare_core.py`); version **v2.8.8** shown in Settings > Core and in About (`core.AETHER_CORE_VERSION`).
 - **SNI custom** switch under the options button on the home screen (Aether + MASQUE / MiM): on = custom names (default chatgpt.com), off = Auto. The SNI modes (Auto / Base / Custom) stay in Settings > Core.
 - Network change: reconnect at once with a fresh scan and **clear the saved gateway + SNI** (`aether-lastconn*`, `aether-sni*`; WARP identity untouched). Also cleared when the network changes while still connecting, and when a session starts on a different network than the previous one (`net_state.json`).
