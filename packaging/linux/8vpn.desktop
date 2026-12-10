@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=8 VPN
+GenericName=VPN client
+Comment=Aether, Psiphon, Tor and Firefox VPN client
+Exec=/opt/8VPN/8VPN
+Icon=8vpn
+Terminal=false
+Categories=Network;Security;
+StartupNotify=false

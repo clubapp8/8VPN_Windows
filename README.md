@@ -1,12 +1,12 @@
 <div align="center">
 
-# 8 VPN for Windows
+# 8 VPN for Windows and Linux
 
 **A small, light and fast desktop VPN / proxy client built on the Aether core**
 
 English · [فارسی](#-فارسی)
 
-[Releases](../../releases) · [Android version](https://github.com/clubapp8/8vpn) · [Telegram](https://t.me/Clubapp8)
+[Releases](https://github.com/clubapp8/8vpn/releases) · [Android version](https://github.com/clubapp8/8vpn) · [Telegram](https://t.me/Clubapp8)
 
 </div>
 
@@ -21,10 +21,13 @@ English · [فارسی](#-فارسی)
 </p>
 
 ### About
-8 VPN is the Windows version of the [8vpn Android app](https://github.com/clubapp8/8vpn). It wraps the **Aether** core in a clean, compact interface with one big connect button, live statistics and every route and protocol the core offers.
+8 VPN is the Windows and Linux version of the [8vpn Android app](https://github.com/clubapp8/8vpn). It wraps the **Aether** core in a clean, compact interface with one big connect button, live statistics and every route and protocol the core offers.
 
 ### Download
-Ready-made builds (installer and portable) are in the **[Releases](../../releases)** section. Download, run, connect. Nothing else is needed.
+Ready-made builds are in the **[Releases](https://github.com/clubapp8/8vpn/releases)** section. Download, run, connect. Nothing else is needed.
+
+- **Windows:** installer (`8VPN-Setup.exe`), portable (`8VPN-Portable.exe`) or zip.
+- **Linux (x86-64):** `8vpn_<version>_amd64.deb` (Debian, Ubuntu, Mint...) or `8VPN-Linux-x64.tar.gz` (any distribution: extract and run `./8VPN`, or run `./install.sh` to install it to `/opt/8VPN` with a menu entry and the `8vpn` command).
 
 ### Features
 - **Two modes**
@@ -62,8 +65,16 @@ Proxy mode : Windows system proxy → Aether HTTP 127.0.0.1:1822 → Internet
 | **Python and PyQt6** | The application and its interface | https://www.riverbankcomputing.com/software/pyqt/ |
 
 ### Requirements
-- Windows, 64-bit
-- Administrator permission for VPN mode (the program asks for it when it starts)
+- Windows, 64-bit. Administrator permission for VPN mode (the program asks for it when it starts).
+- Linux, 64-bit (glibc 2.35 or newer, e.g. Ubuntu 22.04+, Debian 12+, Fedora 36+) with X11 or Wayland. The `.deb` installs the Qt libraries it needs as recommended packages (`libxcb-cursor0`, `libxkbcommon-x11-0`, `libegl1`, `libgl1`); on other distributions install the same libraries.
+
+### Linux notes
+- **VPN mode** needs the right to create a TUN adapter. The `.deb` and `install.sh` give `sing-box` that right once (`setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep /opt/8VPN/core/sing-box`), so the app itself always runs as your normal user. When you run the tar.gz in place, the app asks once through polkit (`pkexec`, needs `libcap2-bin` and polkit) the first time you connect in VPN mode. Running the whole app with `sudo` also works.
+- **Proxy mode** sets the system proxy through GNOME (`gsettings`) or KDE (`kwriteconfig`) and puts your old settings back when you disconnect. Programs that ignore the desktop proxy (most command-line tools) can use `127.0.0.1:1822` (HTTP) or `127.0.0.1:1819` (SOCKS5) directly.
+- Settings and logs are in `~/.config/8VPN`. *Launch at startup* writes `~/.config/autostart/8VPN.desktop`. *Keep awake* uses `systemd-inhibit`.
+- *Split tunnel* names are process names without a path (`firefox`, `telegram-desktop`).
+- The window tray icon needs a tray on your desktop (GNOME needs the AppIndicator extension); without one, closing the window quits the app.
+- Build: `.github/workflows/linux.yml` (Ubuntu 22.04). Local run from source: `pip install -r requirements.txt`, put the Linux cores in `core/` (`TARGET_OS=linux python tools/prepare_core.py` does it after the workflow artifacts are in place), then `python main.py`.
 
 ### Links
 - Android version: https://github.com/clubapp8/8vpn
@@ -90,10 +101,13 @@ Proxy mode : Windows system proxy → Aether HTTP 127.0.0.1:1822 → Internet
 </p>
 
 ### درباره‌ی برنامه
-۸ وی‌پی‌ان نسخه‌ی ویندوز [برنامه‌ی اندروید 8vpn](https://github.com/clubapp8/8vpn) است. هسته‌ی **Aether** را در یک رابط ساده و جمع‌وجور با یک دکمه‌ی بزرگ اتصال، آمار زنده و همه‌ی مسیرها و پروتکل‌های هسته در اختیار شما می‌گذارد.
+۸ وی‌پی‌ان نسخه‌ی ویندوز و لینوکس [برنامه‌ی اندروید 8vpn](https://github.com/clubapp8/8vpn) است. هسته‌ی **Aether** را در یک رابط ساده و جمع‌وجور با یک دکمه‌ی بزرگ اتصال، آمار زنده و همه‌ی مسیرها و پروتکل‌های هسته در اختیار شما می‌گذارد.
 
 ### دانلود
-نسخه‌های آماده (نصب‌کننده و پرتابل) در بخش **[Releases](../../releases)** هستند. دانلود کنید، اجرا کنید و وصل شوید. به هیچ کار دیگری نیاز نیست.
+نسخه‌های آماده در بخش **[Releases](https://github.com/clubapp8/8vpn/releases)** هستند. دانلود کنید، اجرا کنید و وصل شوید. به هیچ کار دیگری نیاز نیست.
+
+- **ویندوز:** نصب‌کننده (`8VPN-Setup.exe`)، پرتابل (`8VPN-Portable.exe`) یا فایل zip.
+- **لینوکس (x86-64):** `8vpn_<version>_amd64.deb` (Debian، Ubuntu، Mint و ...) یا `8VPN-Linux-x64.tar.gz` (هر توزیعی: باز کنید و `./8VPN` را اجرا کنید، یا با `./install.sh` در `/opt/8VPN` نصب کنید تا در منو هم بیاید).
 
 ### امکانات
 - **دو حالت**
@@ -131,8 +145,15 @@ Proxy mode : Windows system proxy → Aether HTTP 127.0.0.1:1822 → Internet
 | **Python و PyQt6** | خود برنامه و رابط کاربری | https://www.riverbankcomputing.com/software/pyqt/ |
 
 ### پیش‌نیازها
-- ویندوز ۶۴ بیتی
-- دسترسی ادمین برای حالت VPN (برنامه هنگام اجرا آن را درخواست می‌کند)
+- ویندوز ۶۴ بیتی. دسترسی ادمین برای حالت VPN (برنامه هنگام اجرا آن را درخواست می‌کند).
+- لینوکس ۶۴ بیتی (glibc نسخه‌ی ۲٫۳۵ یا بالاتر؛ مثلاً Ubuntu 22.04 به بعد، Debian 12 به بعد) با X11 یا Wayland. بسته‌ی `.deb` کتابخانه‌های Qt لازم را پیشنهادی نصب می‌کند؛ روی توزیع‌های دیگر همان کتابخانه‌ها (`libxcb-cursor0`، `libxkbcommon-x11-0`، `libegl1`، `libgl1`) را نصب کنید.
+
+### نکته‌های لینوکس
+- **حالت VPN** به اجازه‌ی ساختن کارت شبکه‌ی TUN نیاز دارد. بسته‌ی `.deb` و `install.sh` یک بار این اجازه را به `sing-box` می‌دهند، پس خود برنامه همیشه با کاربر عادی اجرا می‌شود. اگر نسخه‌ی tar.gz را همان‌جا اجرا کنید، بار اول که در حالت VPN وصل می‌شوید برنامه یک بار از طریق polkit (`pkexec`) رمز می‌خواهد (به `libcap2-bin` و polkit نیاز دارد). اجرای کل برنامه با `sudo` هم کار می‌کند.
+- **حالت پروکسی** پروکسی سیستم را از طریق GNOME (`gsettings`) یا KDE (`kwriteconfig`) تنظیم می‌کند و هنگام قطع اتصال تنظیمات قبلی را برمی‌گرداند. برنامه‌هایی که پروکسی دسکتاپ را نمی‌خوانند (بیشتر ابزارهای ترمینال) می‌توانند مستقیم از `127.0.0.1:1822` (HTTP) یا `127.0.0.1:1819` (SOCKS5) استفاده کنند.
+- تنظیمات و لاگ‌ها در `~/.config/8VPN` هستند. گزینه‌ی «اجرا همراه روشن شدن سیستم» فایل `~/.config/autostart/8VPN.desktop` را می‌سازد.
+- نام برنامه‌ها در تونل تفکیکی بدون مسیر و پسوند نوشته می‌شود (`firefox`، `telegram-desktop`).
+- آیکن سینی سیستم به سینی دسکتاپ نیاز دارد (در GNOME افزونه‌ی AppIndicator)؛ بدون آن بستن پنجره برنامه را کامل می‌بندد.
 
 ### لینک‌ها
 - نسخه‌ی اندروید: https://github.com/clubapp8/8vpn

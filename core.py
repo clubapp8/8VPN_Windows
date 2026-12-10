@@ -1,10 +1,12 @@
-"""8 VPN for Windows - engine side.
+"""8 VPN for Windows and Linux - engine side.
 
     apps -> TUN (sing-box) -> SOCKS5 127.0.0.1:<port> -> Aether -> internet
 
 Two modes:
-  * VPN   - sing-box owns a Wintun adapter and routes the whole PC through Aether (needs admin).
-  * Proxy - only Aether runs; the Windows system proxy is pointed at its HTTP port (no admin).
+  * VPN   - sing-box owns a TUN adapter (Wintun on Windows, /dev/net/tun on Linux) and routes the whole PC through
+            Aether (needs admin on Windows; on Linux root or the cap_net_admin file capability on sing-box).
+  * Proxy - only Aether runs; the system proxy (Windows registry, GNOME or KDE settings) is pointed at its HTTP port
+            (no admin).
 
 Optional: a share gateway (gateway.py) - one address + port (SOCKS5 and HTTP together) that carries the final
 output of the connected mode for other devices.
@@ -15,6 +17,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -30,8 +33,10 @@ VERSION = "8.10"
 AETHER_CORE_VERSION = "v2.8.8"   # the Aether core (clubapp8/8_Aether) shown in Settings and About
 TELEGRAM = "https://t.me/Clubapp8"
 
-NO_WINDOW = 0x08000000  # CREATE_NO_WINDOW
 IS_WIN = sys.platform == "win32"
+IS_LINUX = sys.platform.startswith("linux")
+NO_WINDOW = 0x08000000 if IS_WIN else 0   # CREATE_NO_WINDOW (Windows only)
+EXE = ".exe" if IS_WIN else ""            # suffix of the core programs (aether.exe on Windows, aether on Linux)
 
 
 # ----------------------------------------------------------------- paths
@@ -46,18 +51,39 @@ def resource(*parts) -> str:
     return os.path.join(base, *parts)
 
 
+def child_env() -> dict:
+    """Environment for the core programs. A PyInstaller build on Linux points LD_LIBRARY_PATH at its own bundled
+    libraries; the cores must not inherit that (they use the system ones)."""
+    env = dict(os.environ)
+    if IS_LINUX and getattr(sys, "frozen", False):
+        orig = env.pop("LD_LIBRARY_PATH_ORIG", None)
+        if orig is not None:
+            env["LD_LIBRARY_PATH"] = orig
+        else:
+            env.pop("LD_LIBRARY_PATH", None)
+    return env
+
+
 _c1 = os.path.join(app_dir(), "core")                                   # zip / installed layout
 _c2 = os.path.join(getattr(sys, "_MEIPASS", app_dir()), "core")        # single-file portable build
 CORE_DIR = _c1 if os.path.isdir(_c1) else _c2
-DATA_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
+def _data_base() -> str:
+    if IS_WIN:
+        return os.environ.get("APPDATA", os.path.expanduser("~"))
+    if IS_LINUX:   # ~/.config/8VPN (XDG)
+        return os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.expanduser("~")
+
+
+DATA_DIR = os.path.join(_data_base(), APP_NAME)
 os.makedirs(DATA_DIR, exist_ok=True)
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 PROXY_BACKUP = os.path.join(DATA_DIR, "proxy_backup.json")
 
-AETHER_EXE = os.path.join(CORE_DIR, "aether.exe")
-FXCORE_EXE = os.path.join(CORE_DIR, "fxcore.exe")
-FX_DATA_DIR = os.path.join(DATA_DIR, "firefox")      # fxcore data folder: %APPDATA%\\8VPN\\firefox
-SINGBOX_EXE = os.path.join(CORE_DIR, "sing-box.exe")
+AETHER_EXE = os.path.join(CORE_DIR, "aether" + EXE)
+FXCORE_EXE = os.path.join(CORE_DIR, "fxcore" + EXE)
+FX_DATA_DIR = os.path.join(DATA_DIR, "firefox")      # fxcore data folder: %APPDATA%\\8VPN\\firefox (Windows), ~/.config/8VPN/firefox (Linux)
+SINGBOX_EXE = os.path.join(CORE_DIR, "sing-box" + EXE)
 WINTUN_DLL = os.path.join(CORE_DIR, "wintun.dll")
 
 
@@ -581,7 +607,7 @@ def lan_addresses():
         import psutil
         up = psutil.net_if_stats()
         for name, addrs in psutil.net_if_addrs().items():
-            if name == "8VPN" or "loopback" in name.lower() or (name in up and not up[name].isup):
+            if name in ("8VPN", "lo") or "loopback" in name.lower() or (name in up and not up[name].isup):
                 continue
             for a in addrs:
                 if a.family == socket.AF_INET and not a.address.startswith(("127.", "169.254.", "172.19.0.")):
@@ -656,7 +682,38 @@ def listening_pids(port: int) -> set:
                     pids.add(int(parts[4]))
         except Exception:
             pass
+    elif IS_LINUX:
+        try:
+            out = subprocess.run(["ss", "-ltnpH"], capture_output=True, text=True, timeout=15).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[3].rsplit(":", 1)[-1] == str(port):
+                    pids.update(int(x) for x in re.findall(r"pid=(\d+)", line))
+        except Exception:
+            pass
     return pids
+
+
+def _kill_pid(pid: int):
+    """Linux: ends a process and everything it started."""
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        victims = [p] + p.children(recursive=True)
+        for v in victims:
+            try:
+                v.kill()
+            except Exception:
+                pass
+        return
+    except ImportError:
+        pass
+    except Exception:
+        return   # already gone, or not ours to end
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
 
 
 def free_port(port: int, log=print) -> bool:
@@ -667,8 +724,11 @@ def free_port(port: int, log=print) -> bool:
     for pid in listening_pids(port) - {0, 4, me}:
         log(f"port {port} is used by PID {pid}, closing it")
         try:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                           creationflags=NO_WINDOW, capture_output=True, timeout=15)
+            if IS_WIN:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               creationflags=NO_WINDOW, capture_output=True, timeout=15)
+            else:
+                _kill_pid(pid)
         except Exception as e:
             log(f"could not close PID {pid}: {e}")
     for _ in range(20):
@@ -678,8 +738,22 @@ def free_port(port: int, log=print) -> bool:
     return False
 
 
-CORE_PROCS = ("aether.exe", "sing-box.exe", "psiphon-tunnel-core.exe", "lyrebird.exe", "fxcore.exe")
-HELPER_PROCS = ("aether.exe", "psiphon-tunnel-core.exe", "lyrebird.exe", "fxcore.exe")   # everything except the TUN
+CORE_PROCS = tuple(n + EXE for n in ("aether", "sing-box", "psiphon-tunnel-core", "lyrebird", "fxcore"))
+HELPER_PROCS = tuple(n + EXE for n in ("aether", "psiphon-tunnel-core", "lyrebird", "fxcore"))   # everything except the TUN
+
+
+def _is_core_proc(p, want) -> bool:
+    """A running process that is one of our cores. On Linux the name is cut at 15 characters, and a program of
+    the same name that does not live in our core folder (the user's own sing-box, say) is never touched."""
+    name = (p.info.get("name") or "").lower()
+    if name not in want and not (IS_LINUX and len(name) >= 15 and any(w.startswith(name) for w in want)):
+        return False
+    if IS_LINUX:
+        try:
+            return os.path.realpath(p.exe()).startswith(os.path.realpath(CORE_DIR) + os.sep)
+        except Exception:
+            return False
+    return True
 
 
 def kill_leftovers(log=print, names=CORE_PROCS):
@@ -691,7 +765,7 @@ def kill_leftovers(log=print, names=CORE_PROCS):
         me = os.getpid()
         procs = []
         for p in psutil.process_iter(["name"]):
-            if p.pid != me and (p.info.get("name") or "").lower() in want:
+            if p.pid != me and _is_core_proc(p, want):
                 procs.append(p)
         victims = list(procs)
         for p in procs:
@@ -725,12 +799,57 @@ def kill_leftovers(log=print, names=CORE_PROCS):
 
 
 def is_admin() -> bool:
+    """Windows: elevated. Linux: root, or sing-box carries the file capability that lets it create the TUN device."""
+    if IS_LINUX:
+        return os.geteuid() == 0 or has_tun_caps()
     if not IS_WIN:
         return False
     try:
         return bool(ctypes.windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+_CAP_NET_ADMIN = 12
+
+
+def has_tun_caps(path: str = None) -> bool:
+    """Linux: sing-box has cap_net_admin in its permitted + effective file capabilities (setcap ...+ep)."""
+    try:
+        data = os.getxattr(path or SINGBOX_EXE, "security.capability")
+    except (OSError, AttributeError):
+        return False
+    if len(data) < 8:
+        return False
+    effective = int.from_bytes(data[0:4], "little") & 1
+    permitted = int.from_bytes(data[4:8], "little")
+    return bool(effective and permitted & (1 << _CAP_NET_ADMIN))
+
+
+def grant_tun_permission(log=print) -> bool:
+    """Linux: asks once (a polkit password dialog) to give sing-box the right to create the TUN adapter, so that
+    the app itself keeps running as the normal user. The packages (.deb / install.sh) already do this."""
+    if not IS_LINUX:
+        return False
+    if is_admin():
+        return True
+    if not os.path.isfile(SINGBOX_EXE):
+        log("sing-box is missing")
+        return False
+    setcap = shutil.which("setcap") or next((x for x in ("/usr/sbin/setcap", "/sbin/setcap") if os.path.exists(x)), None)
+    pkexec = shutil.which("pkexec")
+    if not setcap or not pkexec:
+        log("cannot ask for permission: setcap (libcap2-bin) or pkexec (polkit) is missing. Run once as root: "
+            f"setcap cap_net_admin,cap_net_raw,cap_net_bind_service+ep {SINGBOX_EXE}")
+        return False
+    try:
+        r = subprocess.run([pkexec, setcap, "cap_net_admin,cap_net_raw,cap_net_bind_service+ep", SINGBOX_EXE],
+                           capture_output=True, text=True, timeout=180, env=child_env())
+        if r.returncode != 0:
+            log(f"setcap failed ({r.returncode}): {(r.stderr or r.stdout or '').strip()[:200]}")
+    except Exception as e:
+        log(f"setcap failed: {e}")
+    return has_tun_caps()
 
 
 def relaunch_as_admin(extra_args) -> bool:
@@ -749,6 +868,148 @@ def relaunch_as_admin(extra_args) -> bool:
         return False
 
 
+# ------------------------------------------------ Linux system proxy (GNOME / KDE)
+_NO_PROXY = ["localhost", "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1"]
+_GS_KEYS = (("org.gnome.system.proxy", "mode"), ("org.gnome.system.proxy", "ignore-hosts"),
+            ("org.gnome.system.proxy.http", "host"), ("org.gnome.system.proxy.http", "port"),
+            ("org.gnome.system.proxy.https", "host"), ("org.gnome.system.proxy.https", "port"),
+            ("org.gnome.system.proxy.socks", "host"), ("org.gnome.system.proxy.socks", "port"))
+_KDE_KEYS = ("ProxyType", "httpProxy", "httpsProxy", "socksProxy", "NoProxyFor")
+
+
+def _run_quiet(cmd, timeout=10):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=child_env())
+    except Exception:
+        return None
+
+
+def _split_proxy(server: str):
+    """'127.0.0.1:1822' -> ('http', '127.0.0.1', 1822); 'socks=127.0.0.1:1819' -> ('socks', '127.0.0.1', 1819)."""
+    kind = "http"
+    if server.startswith("socks="):
+        kind, server = "socks", server[len("socks="):]
+    host, _, port = server.rpartition(":")
+    return kind, host or "127.0.0.1", int(port)
+
+
+def _kde_tool(prefix: str):
+    return shutil.which(prefix + "6") or shutil.which(prefix + "5")
+
+
+def _linux_proxy_kind() -> str:
+    """kde | gnome | '' (no desktop settings we can drive)."""
+    desk = (os.environ.get("XDG_CURRENT_DESKTOP", "") + ":" + os.environ.get("DESKTOP_SESSION", "")).lower()
+    if "kde" in desk or "plasma" in desk:
+        if _kde_tool("kreadconfig") and _kde_tool("kwriteconfig"):
+            return "kde"
+    if shutil.which("gsettings"):
+        r = _run_quiet(["gsettings", "get", "org.gnome.system.proxy", "mode"])
+        if r is not None and r.returncode == 0:
+            return "gnome"
+    return ""
+
+
+def _kde_get(key):
+    r = _run_quiet([_kde_tool("kreadconfig"), "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key])
+    return (r.stdout.strip() if r is not None and r.returncode == 0 else "")
+
+
+def _kde_set(key, value):
+    _run_quiet([_kde_tool("kwriteconfig"), "--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, str(value)])
+
+
+def _kde_reload():
+    if shutil.which("dbus-send"):
+        _run_quiet(["dbus-send", "--session", "--type=signal", "/KIO/Scheduler",
+                    "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"])
+
+
+def _linux_set_proxy(server: str):
+    kind = _linux_proxy_kind()
+    if not kind:
+        return
+    pk, host, port = _split_proxy(server)
+    if not os.path.exists(PROXY_BACKUP):   # remember what the user had (once)
+        if kind == "gnome":
+            vals = {}
+            for sch, key in _GS_KEYS:
+                r = _run_quiet(["gsettings", "get", sch, key])
+                if r is not None and r.returncode == 0:
+                    vals[f"{sch} {key}"] = r.stdout.strip()
+            backup = {"kind": "gnome", "values": vals}
+        else:
+            backup = {"kind": "kde", "values": {k: _kde_get(k) for k in _KDE_KEYS}}
+        with open(PROXY_BACKUP, "w") as f:
+            json.dump(backup, f)
+    if kind == "gnome":
+        for kd in ("http", "https", "socks"):   # clear the others first, so a leftover never wins
+            _run_quiet(["gsettings", "set", f"org.gnome.system.proxy.{kd}", "host", "''"])
+            _run_quiet(["gsettings", "set", f"org.gnome.system.proxy.{kd}", "port", "0"])
+        for kd in (("socks",) if pk == "socks" else ("http", "https")):
+            _run_quiet(["gsettings", "set", f"org.gnome.system.proxy.{kd}", "host", f"'{host}'"])
+            _run_quiet(["gsettings", "set", f"org.gnome.system.proxy.{kd}", "port", str(port)])
+        _run_quiet(["gsettings", "set", "org.gnome.system.proxy", "ignore-hosts", str(_NO_PROXY)])
+        _run_quiet(["gsettings", "set", "org.gnome.system.proxy", "mode", "'manual'"])
+    else:
+        http = f"http://{host}:{port}" if pk == "http" else ""
+        socks = f"socks://{host}:{port}" if pk == "socks" else ""
+        _kde_set("httpProxy", http)
+        _kde_set("httpsProxy", http)
+        _kde_set("socksProxy", socks)
+        _kde_set("NoProxyFor", ",".join(_NO_PROXY))
+        _kde_set("ProxyType", 1)
+        _kde_reload()
+
+
+def _linux_restore_proxy(b: dict):
+    vals = b.get("values") or {}
+    if b.get("kind") == "gnome" and shutil.which("gsettings"):
+        mode = None
+        for k, v in vals.items():
+            sch, key = k.rsplit(" ", 1)
+            if (sch, key) == ("org.gnome.system.proxy", "mode"):
+                mode = v
+                continue
+            _run_quiet(["gsettings", "set", sch, key, v])
+        if mode is not None:   # the mode goes last, after the addresses are back
+            _run_quiet(["gsettings", "set", "org.gnome.system.proxy", "mode", mode])
+    elif b.get("kind") == "kde" and _kde_tool("kwriteconfig"):
+        for k in _KDE_KEYS:
+            if k != "ProxyType" and k in vals:
+                _kde_set(k, vals[k])
+        _kde_set("ProxyType", vals.get("ProxyType") or 0)
+        _kde_reload()
+
+
+def _desktop_quote(a: str) -> str:
+    """One argument of an Exec= line (freedesktop Desktop Entry spec)."""
+    if not re.search(r'[\s"\'\\><~|&;$*?#()`]', a):
+        return a
+    return '"' + re.sub(r'(["`$\\])', r"\\\1", a) + '"'
+
+
+def _linux_autostart(on: bool):
+    """Start with the desktop session: an XDG autostart entry (~/.config/autostart/8VPN.desktop)."""
+    d = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "autostart")
+    path = os.path.join(d, APP_NAME + ".desktop")
+    if not on:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "--minimized"]
+    else:
+        cmd = [sys.executable, os.path.abspath(sys.argv[0]), "--minimized"]
+    os.makedirs(d, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("[Desktop Entry]\nType=Application\nName=8 VPN\nComment=8 VPN\n"
+                f"Exec={' '.join(_desktop_quote(c) for c in cmd)}\nIcon=8vpn\nTerminal=false\n"
+                "X-GNOME-Autostart-enabled=true\n")
+
+
 # ----------------------------------------------- Windows system proxy
 _INET = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 
@@ -763,6 +1024,9 @@ def _refresh_inet():
 
 
 def set_system_proxy(server: str):
+    if IS_LINUX:
+        _linux_set_proxy(server)
+        return
     if not IS_WIN:
         return
     import winreg
@@ -784,6 +1048,19 @@ def set_system_proxy(server: str):
 
 def restore_system_proxy():
     """Puts the user's previous proxy settings back (safe to call when nothing was changed)."""
+    if IS_LINUX:
+        if os.path.exists(PROXY_BACKUP):
+            try:
+                with open(PROXY_BACKUP) as f:
+                    b = json.load(f)
+                _linux_restore_proxy(b)
+            except Exception:
+                pass
+            try:
+                os.remove(PROXY_BACKUP)
+            except OSError:
+                pass
+        return
     if not IS_WIN or not os.path.exists(PROXY_BACKUP):
         return
     import winreg
@@ -802,7 +1079,11 @@ def restore_system_proxy():
 
 def set_autostart(on: bool):
     """Start with Windows. The app needs admin rights, and Windows silently skips elevated
-    programs listed in the Run key, so a Scheduled Task with the highest privileges is used."""
+    programs listed in the Run key, so a Scheduled Task with the highest privileges is used.
+    Linux: an XDG autostart entry."""
+    if IS_LINUX:
+        _linux_autostart(on)
+        return
     if not IS_WIN:
         return
     import tempfile
@@ -946,7 +1227,9 @@ def socks_download(port: int, host: str, path: str, max_bytes: int, budget: floa
 
 
 # ------------------------------------------------------------ updates
-RELEASES_API = "https://api.github.com/repos/clubapp8/8VPN_Windows/releases/latest"
+# Desktop builds are published in the Android repository's releases, next to the APK.
+RELEASES_PAGE = "https://github.com/clubapp8/8vpn/releases"
+RELEASES_API = "https://api.github.com/repos/clubapp8/8vpn/releases?per_page=30"
 
 
 def _ver_parts(v: str):
@@ -967,21 +1250,38 @@ def is_newer(remote: str, local: str) -> bool:
     return False
 
 
+def pick_release(releases, kind):
+    """Newest published release that has a desktop file of this kind: (tag, download url) or None.
+    Android-only releases in the same repository are skipped. kind: setup | portable | linux."""
+    suffix = {"setup": "setup.exe", "portable": "portable.exe", "linux": ".tar.gz"}[kind]
+    best = None
+    for rel in releases:
+        if rel.get("draft") or rel.get("prerelease"):
+            continue
+        for a in rel.get("assets", []):
+            n = a.get("name", "").lower()
+            url = a.get("browser_download_url")
+            if url and n.endswith(suffix) and (kind != "linux" or "linux" in n):
+                if best is None or is_newer(rel["tag_name"], best[0]):
+                    best = (rel["tag_name"], url)
+                break
+    return best
+
+
 def check_update():
-    """Asks GitHub for the latest release. Returns (tag, newer, download url). Raises on failure."""
+    """Looks for the newest desktop build. Returns (tag, newer, download url). Raises on failure."""
     import urllib.request
     req = urllib.request.Request(RELEASES_API, headers={"Accept": "application/vnd.github+json",
-                                                        "User-Agent": "8vpn-windows"})
+                                                        "User-Agent": "8vpn-linux" if IS_LINUX else "8vpn-windows"})
     with urllib.request.urlopen(req, timeout=15) as r:
-        j = json.load(r)
-    tag = j["tag_name"]
-    page = j.get("html_url") or "https://github.com/clubapp8/8VPN_Windows/releases/latest"
+        releases = json.load(r)
     want = "portable" if CORE_DIR == _c2 else "setup"   # single-file build vs installed / zip build
-    url = page
-    for a in j.get("assets", []):
-        if want in a.get("name", "").lower() and a.get("browser_download_url"):
-            url = a["browser_download_url"]
-            break
+    if IS_LINUX:
+        want = "linux"
+    found = pick_release(releases, want)
+    if found is None:   # no desktop file published yet
+        return VERSION, False, RELEASES_PAGE
+    tag, url = found
     return tag, is_newer(tag, VERSION), url
 
 
@@ -1006,8 +1306,34 @@ def parse_default_route(text: str):
     return (best[1], best[2]) if best else None
 
 
+def parse_default_route_linux(text: str):
+    """Best (lowest metric) IPv4 default route from /proc/net/route, ignoring our own TUN.
+    Returns (gateway, interface name) or None."""
+    best = None
+    for line in (text or "").splitlines()[1:]:
+        f = line.split()
+        if len(f) < 8 or f[1] != "00000000" or f[7] != "00000000" or f[0] == "8VPN":
+            continue
+        try:
+            if not int(f[3], 16) & 1:   # RTF_UP
+                continue
+            metric = int(f[6])
+            gw = socket.inet_ntoa(struct.pack("<L", int(f[2], 16)))
+        except (ValueError, struct.error):
+            continue
+        if best is None or metric < best[0]:
+            best = (metric, gw, f[0])
+    return (best[1], best[2]) if best else None
+
+
 def net_signature():
     """Identifies the physical default network (Wi-Fi / Ethernet / another router). None = offline."""
+    if IS_LINUX:
+        try:
+            with open("/proc/net/route", encoding="ascii") as f:
+                return parse_default_route_linux(f.read())
+        except OSError:
+            return None
     if not IS_WIN:
         return None
     try:
@@ -1107,7 +1433,7 @@ def aether_args(s, fresh: bool, psi_slot: int = 0):
         a += ["--upstream", s.upstream.strip()]
 
     if r.psiphon:
-        exe = _pt_bin("psiphon-tunnel-core.exe")
+        exe = _pt_bin("psiphon-tunnel-core" + EXE)
         if exe:
             a += ["--psiphon-bin", exe]
         a += ["--psiphon-dir", psiphon_dir(psi_slot)]
@@ -1143,14 +1469,14 @@ def aether_args(s, fresh: bool, psi_slot: int = 0):
 
 
 def split_names(v: str):
-    """Program names from the split-tunnel text (adds .exe when missing)."""
+    """Program names from the split-tunnel text (Windows: adds .exe when missing)."""
     out = []
     for x in re.split(r"[,\n;]+", v or ""):
         x = x.strip().strip('"')
         if not x:
             continue
         x = os.path.basename(x.replace("\\", "/"))
-        out.append(x if x.lower().endswith(".exe") else x + ".exe")
+        out.append(x if not IS_WIN or x.lower().endswith(".exe") else x + ".exe")
     return list(dict.fromkeys(out))
 
 
@@ -1179,7 +1505,8 @@ def singbox_config(s, stack=None) -> dict:
     rules = [
         {"action": "sniff"},
         {"process_name": list(CORE_PROCS), "outbound": "direct"},
-        {"process_path_regex": ["(?i)^" + re.escape(CORE_DIR) + r"\\.*"], "outbound": "direct"},
+        {"process_path_regex": [("(?i)^" + re.escape(CORE_DIR) + r"\\.*") if IS_WIN else ("^" + re.escape(CORE_DIR) + "/.*")],
+         "outbound": "direct"},
     ]
     apps = split_names(s.split_apps)
     if apps and s.split_mode == "exclude":
@@ -1402,7 +1729,7 @@ class FirefoxCore:
         kw = {}
         if IS_WIN:
             kw["creationflags"] = NO_WINDOW
-        env = dict(os.environ)
+        env = child_env()
         env["HOME"] = self.data_dir
         self.proc = p = subprocess.Popen(
             args, cwd=self.data_dir, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -2120,7 +2447,7 @@ class Controller(QObject):
             raise Fatal("share_all_failed")
 
     def _bring_up(self, s, fresh: bool) -> bool:
-        if not IS_WIN:
+        if not (IS_WIN or IS_LINUX):
             raise Fatal("windows_only")
         fx_route = uses_firefox(s)
         if not os.path.exists(AETHER_EXE) and (not fx_route or route_of(s).name == "aether_firefox"):
@@ -2132,7 +2459,7 @@ class Controller(QObject):
                 raise Fatal("fx_err_no_account")
         vpn = s.mode == "vpn"
         if vpn:
-            if not (os.path.exists(SINGBOX_EXE) and os.path.exists(WINTUN_DLL)):
+            if not (os.path.exists(SINGBOX_EXE) and (os.path.exists(WINTUN_DLL) or not IS_WIN)):
                 raise Fatal("core_missing")
             if not is_admin():
                 raise Fatal("need_admin")
@@ -2255,7 +2582,7 @@ class Controller(QObject):
         self._log("exec: aether " + " ".join(args))
         self._aether = subprocess.Popen(
             [AETHER_EXE] + args, cwd=os.path.join(DATA_DIR, "aether"),
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW, env=child_env())
         threading.Thread(target=self._pump, args=(self._aether, "aether"), daemon=True).start()
 
         # First route search may take long on a bad network (Tor most of all).
@@ -2386,7 +2713,7 @@ class Controller(QObject):
         t0 = time.time()
         proc = subprocess.Popen(
             [SINGBOX_EXE, "run", "-c", cfg_path, "-D", work], cwd=CORE_DIR,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, creationflags=NO_WINDOW, env=child_env())
         self._singbox = proc
         threading.Thread(target=self._pump, args=(proc, "tun"), daemon=True).start()
         while not self._stop.is_set() and time.time() - t0 < 20:
@@ -2430,8 +2757,8 @@ class Controller(QObject):
                 self._tun_busy = False
 
     def _await_network(self):
-        """After a drop: wait (without using connection attempts) until Windows has a default network."""
-        if not IS_WIN:
+        """After a drop: wait (without using connection attempts) until the PC has a default network."""
+        if not (IS_WIN or IS_LINUX):
             return
         logged = False
         while not self._stop.is_set() and net_signature() is None:
@@ -2441,7 +2768,27 @@ class Controller(QObject):
             self._sleep(2)
 
     def _keep_awake(self, stop_ev):
-        """Keeps Windows from going to sleep while connected (the thread that sets the flag must stay alive)."""
+        """Keeps the PC from going to sleep while connected (Windows: the thread that sets the flag must stay alive;
+        Linux: a systemd-inhibit lock held by a helper process)."""
+        if IS_LINUX:
+            exe = shutil.which("systemd-inhibit")
+            if not exe:
+                return
+            p = None
+            try:
+                p = subprocess.Popen([exe, "--what=sleep", "--who=8 VPN", "--why=VPN is connected", "--mode=block",
+                                      "sleep", "infinity"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     env=child_env())
+                stop_ev.wait()
+            except Exception:
+                pass
+            finally:
+                if p is not None:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            return
         if not IS_WIN:
             return
         try:
@@ -2667,7 +3014,7 @@ class Controller(QObject):
             if self._proxy_on:
                 restore_system_proxy()
                 self._proxy_on = False
-            if IS_WIN and had:  # Psiphon/Tor helpers can outlive aether.exe and keep ports busy
+            if had:  # Psiphon/Tor helpers can outlive aether and keep ports busy
                 kill_leftovers(lambda m: None)
 
     @staticmethod

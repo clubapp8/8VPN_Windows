@@ -20,7 +20,7 @@ from core import S, TELEGRAM, VERSION, Controller
 from ui_kit import (L, Btn, Card, Chips, ClickCard, ConnectButton, Dot, Icon, IconButton, LogoMark, SectionTitle,
                     Segmented, Sheet, SwitchRow, Tile, flag_pixmap, fmt_rate, paint_icon, pal, qss, rtl)
 
-GITHUB = "https://github.com/clubapp8/8VPN_Windows"
+GITHUB = "https://github.com/clubapp8/8VPN_Windows_linux"
 GITHUB_ANDROID = "https://github.com/clubapp8/8vpn"
 
 REGIONS = {
@@ -1588,6 +1588,8 @@ class MainWindow(QWidget):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.MouseButton.LeftButton and e.position().y() < 62:
+            if core.IS_LINUX and self.windowHandle() is not None and self.windowHandle().startSystemMove():
+                return   # the window manager moves it (the only way on Wayland)
             self._drag = e.globalPosition().toPoint() - self.frameGeometry().topLeft()
 
     def mouseMoveEvent(self, e):
@@ -1623,12 +1625,22 @@ class MainWindow(QWidget):
             if S.mode == "vpn" and not core.is_admin():
                 h._err = L("need_admin_ask")
                 h.update_status_line()
-                if core.relaunch_as_admin(["--connect"]):
-                    QTimer.singleShot(300, self.quit_app)
-                else:
-                    h._err = L("admin_denied")
+                if core.IS_LINUX:
+                    # No restart needed: one polkit prompt gives sing-box the right to create the TUN adapter.
+                    QApplication.processEvents()
+                    if not core.grant_tun_permission(self.ctl._log):
+                        h._err = L("admin_denied")
+                        h.update_status_line()
+                        return
+                    h._err = ""
                     h.update_status_line()
-                return
+                else:
+                    if core.relaunch_as_admin(["--connect"]):
+                        QTimer.singleShot(300, self.quit_app)
+                    else:
+                        h._err = L("admin_denied")
+                        h.update_status_line()
+                    return
             self.ctl.start()
         elif self.ctl.phase != "stopping":
             self._restart = False   # a manual disconnect cancels a pending "Reconnect now"
@@ -1693,7 +1705,21 @@ class MainWindow(QWidget):
 
 # ------------------------------------------------------------------ entry
 def single_instance(wait_s=0.0):
-    """Named mutex so only one copy runs. Returns False if another copy is alive."""
+    """Named mutex (Windows) or lock file (Linux) so only one copy runs. Returns False if another copy is alive."""
+    if core.IS_LINUX:
+        import fcntl
+        end = time.time() + wait_s
+        while True:
+            f = open(os.path.join(core.DATA_DIR, "instance.lock"), "w")
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                single_instance.handle = f   # the lock lives as long as the process
+                return True
+            except OSError:
+                f.close()
+                if time.time() >= end:
+                    return False
+                time.sleep(0.2)
     if not core.IS_WIN:
         return True
     k = ctypes.windll.kernel32
@@ -1725,7 +1751,13 @@ def main():
             pass
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
-    app.setFont(QFont("Segoe UI", 10))
+    if core.IS_WIN:
+        app.setFont(QFont("Segoe UI", 10))
+    else:   # the system font (Segoe UI does not exist there)
+        f = app.font()
+        f.setPointSize(10)
+        app.setFont(f)
+        app.setDesktopFileName("8vpn")   # matches 8vpn.desktop: window icon and grouping on Wayland
     ctl = Controller()
     core.restore_system_proxy()  # undo a proxy left behind by a crash
     w = MainWindow(ctl)

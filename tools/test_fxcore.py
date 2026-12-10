@@ -221,7 +221,7 @@ sys.stdin.read()   # stops when stdin closes
     core.FxLocationCache.save(locs, lc)
     back = core.FxLocationCache.load(lc)
     assert [(l.code, l.name, l.city, l.recommended) for l in back] == [("US", "USA", "NY", True)]
-    assert "fxcore.exe" in core.HELPER_PROCS and "fxcore.exe" in core.CORE_PROCS
+    assert os.path.basename(core.FXCORE_EXE) in core.HELPER_PROCS and os.path.basename(core.FXCORE_EXE) in core.CORE_PROCS
 
     c.token = "wrong"
     assert c.status() is None

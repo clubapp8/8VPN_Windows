@@ -1,3 +1,26 @@
+# 8VPN Linux build (8.10)
+
+New: the same app now builds for Linux (x86-64) - `.deb` and `.tar.gz` from `.github/workflows/linux.yml` (the Windows workflow is unchanged).
+
+- `core.py`: platform layer. Core programs lose the `.exe` suffix on Linux (`EXE`), data folder is `~/.config/8VPN`,
+  system proxy through GNOME `gsettings` / KDE `kwriteconfig` (backup + restore like the Windows registry code),
+  autostart through `~/.config/autostart/8VPN.desktop`, default-route watch from `/proc/net/route`,
+  keep-awake through `systemd-inhibit`, `child_env()` (PyInstaller's `LD_LIBRARY_PATH` must not reach the cores),
+  leftover cleanup only touches programs from our own `core/` folder (never the user's own sing-box).
+- TUN permission: `is_admin()` is true for root or when `sing-box` has `cap_net_admin` (file capability, set by the
+  packages); otherwise `grant_tun_permission()` asks once through `pkexec setcap`. No restart of the app is needed.
+- `main.py`: lock-file single instance, system font, window drag through `startSystemMove()` (Wayland), toggle logic for Linux.
+- `tools/prepare_core.py`: `TARGET_OS=linux` (sing-box `.tar.gz`, no Wintun, ELF checks, `chmod +x`).
+- `packaging/linux/`: `package.sh` (tar.gz + deb), `install.sh`, `uninstall.sh`, `8vpn.desktop`.
+- `tools/test_linux.py`: default route, GNOME proxy set/restore (fake `gsettings`), autostart, capability parsing, process matching.
+- i18n: Windows-only wording made neutral (autostart, keep awake, admin prompt, firewall); `split_hint` is `chrome, telegram`.
+
+Windows paths are unchanged (every new branch sits behind `IS_LINUX`; `EXE` / `NO_WINDOW` keep their Windows values).
+
+Not run on a real Linux desktop and the workflow has not run on GitHub: here only `py_compile`, `check_i18n.py`, `test_linux.py`,
+the crypto/backup/usage tests (PyQt6 could not be installed) and `package.sh` (deb + tar.gz) were run. First thing to check on a real
+machine: Aether / Psiphon build scripts with `linux amd64`, `sing-box` asset name, TUN start with the capability, tray icon on GNOME.
+
 # 8VPN Windows 8.10 (matches Android 8.10)
 
 - Firefox server: "Choose" now works. Tapping it without a saved location opens the location list first (before, the setting fell back to Auto at once). A location row is always shown under Auto / Fast / Choose (Home and Settings); picking a location switches the server to Choose by itself.
